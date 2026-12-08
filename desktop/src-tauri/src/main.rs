@@ -252,14 +252,21 @@ fn overlay_visible(app: &tauri::AppHandle, visible: bool) {
     }
 }
 fn show(app: &tauri::AppHandle, route: Option<&str>) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
-    }
-    if let Some(r) = route {
-        let _ = app.emit("navigate", r);
-    }
+    let handle = app.clone();
+    let route = route.map(str::to_owned);
+    let _ = app.run_on_main_thread(move || {
+        let Some(window) = handle.get_webview_window("main") else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        let _ = handle.set_activation_policy(tauri::ActivationPolicy::Regular);
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        if let Some(route) = route {
+            let _ = handle.emit("navigate", route);
+        }
+    });
 }
 fn show_tray(app: &tauri::AppHandle, toggle: bool) {
     #[cfg(target_os = "macos")]
@@ -1218,7 +1225,8 @@ fn main() {
             show(app, None)
         }))
     };
-    builder
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut app = builder
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::Builder::new().build())
@@ -1560,6 +1568,12 @@ fn main() {
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 let _ = w.hide();
+                #[cfg(target_os = "macos")]
+                if w.label() == "main" {
+                    let _ = w
+                        .app_handle()
+                        .set_activation_policy(tauri::ActivationPolicy::Accessory);
+                }
             }
             tauri::WindowEvent::Focused(false) if w.label() == "tray" => {
                 let _ = w.hide();
@@ -1567,16 +1581,18 @@ fn main() {
             _ => {}
         })
         .build(tauri::generate_context!())
-        .expect("cannot build Macrun Desktop")
-        .run(|app, event| {
-            if matches!(event, tauri::RunEvent::Ready) {
-                native::set_application_icon();
-            }
-            if let tauri::RunEvent::ExitRequested { api, .. } = event
-                && !app.state::<Runtime>().exiting.load(Ordering::SeqCst)
-            {
-                api.prevent_exit();
-                request_exit(app);
-            }
-        });
+        .expect("cannot build Macrun Desktop");
+    #[cfg(target_os = "macos")]
+    app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+    app.run(|app, event| {
+        if matches!(event, tauri::RunEvent::Ready) {
+            native::set_application_icon();
+        }
+        if let tauri::RunEvent::ExitRequested { api, .. } = event
+            && !app.state::<Runtime>().exiting.load(Ordering::SeqCst)
+        {
+            api.prevent_exit();
+            request_exit(app);
+        }
+    });
 }
