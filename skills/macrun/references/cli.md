@@ -13,6 +13,16 @@ macrun status
 macrun --workspace /path/to/source sync
 ```
 
+The server host has a work directory shown as `work_directory` in `macrun status` (default `<data>/work`, configurable with `macrun serve --work-directory /absolute/path`). Use managed scratch folders under it for temporary server-side artifacts instead of creating `mktemp -d` folders in `$HOME` or `/tmp`:
+
+```bash
+macrun scratch --name review        # prints an absolute folder under <work_directory>/.macrun/scratch/
+macrun scratch --list
+macrun scratch --remove /path/to/scratch/folder
+```
+
+Scratch folders are removed automatically 24 hours after their last modification if not removed explicitly.
+
 For a server with multiple clients, choose a stable ID from `macrun status` (`workers[].client_id`) and pass `--client CLIENT_UUID` or set `MACRUN_CLIENT`. Use it consistently for execution, task polling, synchronization and files. Set `--client CLIENT_UUID` before `mcp` to give that MCP entry a default; tools may override it with their `client_id` argument. Without a selection, multiple online clients produce `client_required` rather than choosing a machine arbitrarily.
 
 The source directory contains `macrun.toml`:
@@ -43,12 +53,13 @@ macrun cancel UUID
 macrun call file.read --args '{"path":"/Users/YOU/macrun-work/project/report.txt","offset":0,"length":65536,"text":true}'
 macrun upload ./local-input.zip /Users/YOU/macrun-work/project/input.zip
 macrun download /Users/YOU/macrun-work/project/report.txt ./local-report.txt
+macrun download /Users/YOU/macrun-work/project/report.txt  # saved in a new managed scratch folder; prints its path
 
 macrun call mcp.servers
 macrun call mcp.tools --args '{"server":"BACKEND_NAME"}'
 ```
 
-Upload sources and download destinations are server-host paths; remote paths belong to the worker. CLI raw backend output is JSON and may contain base64. Prefer the MCP frontend for displaying images to a multimodal agent.
+Upload sources are server-host paths read as given; remote paths belong to the worker. Download destinations are server-host paths confined to the server work directory: relative `LOCAL` paths resolve under that directory, absolute paths must already be inside it, and omitting `LOCAL` creates a managed scratch folder. Absolute destinations outside the server work directory are rejected (`path_denied`). Use `macrun scratch` for temporary extracted or review folders and remove them when the task is finished. CLI raw backend output is JSON and may contain base64. Prefer the MCP frontend for displaying images to a multimodal agent.
 
 A backend call, after discovering its session and schema:
 

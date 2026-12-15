@@ -24,6 +24,7 @@ pub mod retention;
 pub mod safety;
 pub mod scheduler;
 pub mod screenshot;
+pub mod server_work;
 pub mod snapshot;
 pub mod sync_transfer;
 pub mod transfer;

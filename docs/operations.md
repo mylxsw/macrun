@@ -120,6 +120,8 @@ To test autostart, schedule an authorized login/reboot test and repeat these che
 | Click acknowledged but no effect | Fresh screenshot/tree and grounded target; do not equate event delivery with UI outcome |
 | `unknown` task | Inspect actual effects; do not automatically repeat side effects with a new UUID |
 | Source not updating | Watch process lifecycle, workspace/config/exclusions, last successful sync and source changes during scanning |
+| `download` fails `path_denied` | Server work directory from `macrun status`; use `macrun scratch`, omit `LOCAL`, or pass a path inside that directory |
+| Temporary server folders in `$HOME` | Agent shell created them outside Macrun; use `macrun scratch` and remove old folders manually after inspection |
 | Old behavior after build | Distribution file may differ from installed executable; check service arguments and restart matching binaries |
 
 Network reconnect retains worker tasks and backend sessions, but worker restart does not promise process continuation. Completed results remain in the worker data directory until the automatic storage policy expires them (see below). Service stdout/stderr logs still require external rotation.
@@ -140,7 +142,25 @@ Existing `safety.json` files pick up these defaults; no migration is needed. Loc
 
 This is a soft budget: active tasks, data in use by commands or downloads, unresolved process recovery journals, and results from the past hour are protected. Cleanup retries on later sweeps; protected data can temporarily exceed the budget. Usage and reclaimed bytes are logical file sizes sampled during the sweep, not physical filesystem free space. Malformed or mismatched records are left intact and reported as errors; symlinked task directories are skipped. Inspect ownership/permissions before manually repairing these entries. Partial directory deletion is retried using its durable deduplication record.
 
-Only real UUID-named directories under the worker's `tasks/` with matching terminal records and their tracked snapshots are eligible. Original command working directories, synchronized project roots, mirror metadata, credentials, application/service logs and unrelated files are outside this policy. Keep build-cache and log rotation policies for those locations. Resumable upload staging files keep their existing 24-hour inactivity cutoff and destination lease protection; their task ownership journal remains until cleanup can safely handle the staging files. Sync incoming staging files are checked on subsequent sync, and server sync-job records retain their separate 30-day cleanup.
+Only real UUID-named directories under the worker's `tasks/` with matching terminal records and their tracked snapshots are eligible. Original command working directories, synchronized project roots, mirror metadata, credentials, application/service logs and unrelated files are outside this policy. Keep build-cache and log rotation policies for those locations. Resumable upload staging files keep their existing 24-hour inactivity cutoff and destination lease protection; their task ownership journal remains until cleanup can safely handle the staging files. Sync incoming staging files are checked on subsequent sync, and server sync-job records retain their separate 30-day cleanup. Server-host scratch folders follow the separate policy below.
+
+## Server work directory
+
+The agent-host side also keeps its temporary files in a configured work directory. `macrun serve` defaults to `<data>/work` (for example `$HOME/.local/share/macrun-server/work`); pass `--work-directory /absolute/path` to use a different folder. The directory is created at startup, and `macrun status` / `device_status` reports it as the top-level `work_directory`.
+
+Use managed scratch folders for downloads, evidence extraction, reviews and other temporary task artifacts on the server host instead of creating `mktemp -d` directories in `$HOME` or `/tmp`:
+
+```bash
+SCRATCH=$(macrun scratch --name review)
+macrun download /Users/YOU/macrun-work/project/report.txt "$SCRATCH/report.txt"
+# ... use the files ...
+macrun scratch --remove "$SCRATCH"
+macrun scratch --list
+```
+
+Omit `LOCAL` in `macrun download REMOTE` to create a managed scratch folder automatically and save the remote basename there; the CLI prints the resulting server-host path. Relative `LOCAL` paths resolve under the server work directory, and absolute destinations must already be inside it; other destinations are rejected with `path_denied` before anything is written. `--resume` therefore requires an explicit local destination inside the work directory. `macrun upload` reads local source paths as given, so source project files outside the work directory remain usable.
+
+Scratch folders live under `<work_directory>/.macrun/scratch/` with mode `0700` and a `.macrun-scratch.json` ownership marker naming the folder and creation time. The server sweeps them at startup and hourly. A folder is removed only when it is a real direct child directory, its marker matches its directory name, its creation time is not in the future, and every entry inside it has been unmodified for 24 hours. Malformed markers and symlinked `.macrun` storage are left intact and reported as errors; nested symlinks are unlinked without touching their targets. Explicit `macrun scratch --remove` checks the same ownership marker and directory scope. Unmanaged files and directories in the work directory, source checkouts, home-directory folders created outside Macrun, and synchronized project roots are never scanned or deleted. Existing stray server-host directories created by older agent shell workflows must be inspected and removed separately.
 
 ## Macrun work directory
 
@@ -152,7 +172,8 @@ Set each project's `remote_root` in `macrun.toml` to a relative subfolder such
 as `gul-715/tf`. Use the `workspace_root` returned by a successful sync when
 executing project commands. Commands without `cwd` or `workspace_root` start in
 the work directory. Relative paths start there, and absolute paths are accepted
-inside that directory. The work directory is also reported by `macrun status`.
+inside that directory. The worker's work directory is reported as
+`worker.work_directory` by `macrun status` and `device_status`.
 
 The worker rejects out-of-directory sync, file operations, and command start
 requests with `path_denied`. On macOS, commands can write to the work directory

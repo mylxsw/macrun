@@ -49,7 +49,7 @@ def control(action,**args):
   result=json.loads(exact(struct.unpack('>I',exact(4))[0]));assert not isinstance(result.get('error'),str),result;return result
 try:
  cli('init','--data',str(server))
- srvargs=['--socket',sock,'serve','--listen',f'127.0.0.1:{port}','--data',str(server)]
+ srvargs=['--socket',sock,'serve','--listen',f'127.0.0.1:{port}','--data',str(server),'--work-directory',str(root)]
  if transport in ('tcp','auto'):
   srvargs+=['--tcp-listen',f'127.0.0.1:{port}']
   if transport=='auto':srvargs[srvargs.index('--listen')+1]='127.0.0.1:0'
@@ -85,6 +85,23 @@ try:
  assert (root/'download').read_bytes()==blob
  cli('download','--resume',str(mirror/'binary'),str(root/'resumed'))
  assert (root/'resumed').read_bytes()==blob and not (root/'resumed.macrun-download').exists()
+ scratch=pathlib.Path(cli('scratch','--name','review'))
+ assert scratch.is_dir() and scratch.parent==root/'.macrun/scratch' and scratch.name.startswith('review-')
+ (scratch/'evidence.txt').write_text('temporary')
+ listed=json.loads(cli('scratch','--list'))
+ assert any(item['path']==str(scratch) for item in listed['folders'])
+ default_download=pathlib.Path(cli('download',str(mirror/'binary')))
+ assert default_download.read_bytes()==blob and default_download.parent.parent==root/'.macrun/scratch'
+ repeated=pathlib.Path(cli('download',str(mirror/'binary')))
+ assert repeated!=default_download and repeated.read_bytes()==blob
+ assert cli('scratch','--remove',str(scratch))==str(scratch) and not scratch.exists()
+ assert cli('scratch','--remove',str(default_download.parent))==str(default_download.parent)
+ assert cli('scratch','--remove',str(repeated.parent))==str(repeated.parent)
+ relative=pathlib.Path(cli('download',str(mirror/'binary'),'relative-download.bin'))
+ assert relative==root/'relative-download.bin' and relative.read_bytes()==blob
+ assert 'path_denied' in cli('download',str(mirror/'binary'),'/tmp/macrun-outside-download',ok=False)
+ assert 'path_denied' in cli('download',str(mirror/'binary'),'../outside-download',ok=False)
+ assert 'explicit local path' in cli('download','--resume',str(mirror/'binary'),ok=False)
  produced=done(submit('printf generated-file > build-output',outputs=['build-output']))
  assert produced['metrics']['bytes']['declared_outputs']==len(b'generated-file')
  dashboard=control('metrics_dashboard');assert dashboard['measured']>0 and dashboard['bytes']['payload']>=len(blob)*2

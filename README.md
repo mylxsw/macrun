@@ -217,9 +217,11 @@ Run on **Linux**; remote paths refer to the Mac:
 
 ```bash
 macrun call file.read --args '{"path":"/tmp/report.txt","text":true}'
-macrun download /tmp/report.txt ./report.txt
+macrun download /tmp/report.txt          # creates a managed scratch folder in the server work directory and prints the saved path
 macrun upload ./input.zip /tmp/input.zip
 ```
+
+On the server host, `macrun serve` uses a work directory (default `<data>/work`, override with `--work-directory`). `macrun download` accepts only destinations inside it: relative paths resolve there, absolute destinations outside are rejected, and omitting `LOCAL` creates a managed scratch folder. Use `macrun scratch --name LABEL` for temporary review/evidence folders and `macrun scratch --remove PATH` when finished; abandoned scratch folders are cleaned automatically after 24 hours without modification. Unmanaged files in the work directory and other server locations are never removed. See [the operations guide](docs/operations.md#server-work-directory).
 
 An agent can read a Mac PNG/JPEG using `file_image`. The image must already exist; this tool does not take a screenshot.
 
