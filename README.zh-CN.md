@@ -217,9 +217,11 @@ macrun sync --watch --interval-ms 1000
 
 ```bash
 macrun call file.read --args '{"path":"/tmp/report.txt","text":true}'
-macrun download /tmp/report.txt ./report.txt
+macrun download /tmp/report.txt          # 在服务器端工作目录中创建受管临时目录，并输出保存路径
 macrun upload ./input.zip /tmp/input.zip
 ```
+
+服务器端的 `macrun serve` 使用独立的工作目录（默认 `<data>/work`，可通过 `--work-directory` 指定）。`macrun download` 的本地目标只能位于该工作目录内：相对路径按工作目录解析，之外绝对路径会被拒绝；省略 `LOCAL` 时会创建受管临时目录。临时评审、下载或证据目录请使用 `macrun scratch --name LABEL` 创建，并在任务结束时用 `macrun scratch --remove PATH` 删除；闲置超过 24 小时的受管临时目录会自动清理。工作目录中不由 Macrun 管理的文件以及其他服务器目录不会被删除。详见[运维手册](docs/operations.md#server-work-directory)。
 
 Agent 也可以通过 `file_image` 读取 Mac 上的 PNG/JPEG。图片必须已经存在，这个工具本身不负责截图。
 

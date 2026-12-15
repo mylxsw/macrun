@@ -43,7 +43,26 @@ pub async fn serve_with_tcp(
     data: PathBuf,
     tcp: Option<std::net::SocketAddr>,
 ) -> Result<()> {
+    serve_with_options(listen, socket, data, tcp, None).await
+}
+pub async fn serve_with_options(
+    listen: std::net::SocketAddr,
+    socket: PathBuf,
+    data: PathBuf,
+    tcp: Option<std::net::SocketAddr>,
+    work_directory: Option<PathBuf>,
+) -> Result<()> {
     let _lock = wire::lock(&data)?;
+    let work_directory = match work_directory {
+        Some(path) => {
+            anyhow::ensure!(path.is_absolute(), "server work directory must be absolute");
+            std::fs::create_dir_all(&path)?;
+            let path = std::fs::canonicalize(&path)?;
+            crate::server_work::prepare(&path)?;
+            Some(path)
+        }
+        None => None,
+    };
     let token = std::fs::read_to_string(data.join("token"))?
         .trim()
         .to_string();
@@ -95,7 +114,7 @@ pub async fn serve_with_tcp(
     crate::logging::event(
         "server",
         "listening",
-        json!({"address":endpoint.local_addr()?.to_string(),"socket":socket}),
+        json!({"address":endpoint.local_addr()?.to_string(),"socket":socket,"work_directory":work_directory}),
     );
     let mut cleanup = tokio::time::interval(Duration::from_secs(3600));
     loop {
@@ -103,13 +122,27 @@ pub async fn serve_with_tcp(
             _=cleanup.tick()=>{
                 let d=data.clone();
                 tokio::spawn(async move {let _=crate::wire::blocking(move||crate::retention::sync_jobs(&d,now().saturating_sub(30*86_400_000))).await;});
+                if let Some(work)=work_directory.clone() {
+                    tokio::spawn(async move {
+                        let report=crate::wire::blocking(move||crate::server_work::sweep(&work,now())).await;
+                        match report {
+                            Ok(Ok(value))=>{
+                                if value["removed"].as_u64().unwrap_or(0)>0 {
+                                    crate::logging::event("server","work_cleanup",json!({"status":"succeeded","removed":value["removed"],"reclaimed_bytes":value["reclaimed_bytes"],"errors":value["errors"]}));
+                                }
+                            }
+                            Ok(Err(error))=>crate::logging::event("server","work_cleanup",json!({"status":"failed","error":format!("{error:#}")})),
+                            Err(error)=>crate::logging::event("server","work_cleanup",json!({"status":"failed","error":format!("{error:#}")})),
+                        }
+                    });
+                }
             },
             accepted=async{if let Some((listener,acceptor))=&tcp{let (stream,_)=listener.accept().await?;Ok::<_,anyhow::Error>((stream,acceptor.clone()))}else{std::future::pending().await}}=>{
                 let (stream,acceptor)=accepted?;let s=state.clone();let t=token.clone();let d=data.clone();
                 tokio::spawn(async move {let result=async{let conn=crate::transport::accept(stream,acceptor).await?;register_connection(conn,s,t,d).await}.await;if result.is_err(){crate::logging::event("server","tcp_connection_error",json!({"status":"failed"}));}});
             },
             incoming=endpoint.accept()=>{if let Some(incoming)=incoming {let s=state.clone();let t=token.clone();let d=data.clone();tokio::spawn(async move {if register(incoming,s,t,d).await.is_err() {crate::logging::event("server", "connection_error", json!({"status":"failed"}));}});}},
-            accepted=local.accept()=>{let (stream,_)=accepted?;let s=state.clone();let d=data.clone();tokio::spawn(async move {if handle_cli(stream,s,d).await.is_err(){crate::logging::event("server", "cli_error", json!({"status":"failed","reason":"request_decode_or_transport_failed"}));}});},
+            accepted=local.accept()=>{let (stream,_)=accepted?;let s=state.clone();let d=data.clone();let w=work_directory.clone();tokio::spawn(async move {if handle_cli(stream,s,d,w).await.is_err(){crate::logging::event("server", "cli_error", json!({"status":"failed","reason":"request_decode_or_transport_failed"}));}});},
             _=tokio::signal::ctrl_c()=>break,
         }
     }
@@ -257,7 +290,80 @@ async fn register_connection(
     );
     result
 }
-async fn handle_cli(mut socket: UnixStream, state: Shared, data: PathBuf) -> Result<()> {
+async fn handle_work(kind: &str, args: &Value, work_directory: Option<&std::path::Path>) -> Reply {
+    let Some(dir) = work_directory else {
+        return Reply::Error {
+            error: Fault::new(
+                "not_configured",
+                "server has no work directory; start macrun serve with --work-directory",
+            ),
+        };
+    };
+    if kind == "work.info" {
+        return Reply::Status {
+            value: json!({
+                "work_directory": dir,
+                "scratch_directory": dir.join(".macrun/scratch"),
+                "scratch_retention_ms": crate::server_work::SCRATCH_RETENTION_MS,
+            }),
+        };
+    }
+    let result = match kind {
+        "work.scratch.create" => {
+            let name = match args.get("name") {
+                Some(Value::String(name)) => Some(name.clone()),
+                Some(Value::Null) | None => None,
+                Some(_) => {
+                    return Reply::Error {
+                        error: Fault::new("invalid_argument", "name must be a string"),
+                    };
+                }
+            };
+            let dir = dir.to_path_buf();
+            let timestamp = now();
+            crate::wire::blocking(move || {
+                crate::server_work::create(&dir, name.as_deref(), timestamp)
+            })
+            .await
+            .and_then(|result| result)
+        }
+        "work.scratch.remove" => {
+            let Some(path) = args.get("path").and_then(Value::as_str) else {
+                return Reply::Error {
+                    error: Fault::new("invalid_argument", "path must be a string"),
+                };
+            };
+            let dir = dir.to_path_buf();
+            let path = PathBuf::from(path);
+            crate::wire::blocking(move || crate::server_work::remove(&dir, &path))
+                .await
+                .and_then(|result| result)
+        }
+        "work.scratch.list" => {
+            let dir = dir.to_path_buf();
+            crate::wire::blocking(move || crate::server_work::list(&dir))
+                .await
+                .and_then(|result| result)
+        }
+        _ => {
+            return Reply::Error {
+                error: Fault::new("invalid_argument", "unknown work operation"),
+            };
+        }
+    };
+    match result {
+        Ok(value) => Reply::Status { value },
+        Err(error) => Reply::Error {
+            error: Fault::new("work_failed", format!("{error:#}")),
+        },
+    }
+}
+async fn handle_cli(
+    mut socket: UnixStream,
+    state: Shared,
+    data: PathBuf,
+    work_directory: Option<PathBuf>,
+) -> Result<()> {
     let mut req: Request = wire::recv(&mut socket).await?;
     let target_value = req.args.as_object_mut().and_then(|a| a.remove("client_id"));
     if target_value.as_ref().is_some_and(|v| !v.is_string()) {
@@ -274,6 +380,11 @@ async fn handle_cli(mut socket: UnixStream, state: Shared, data: PathBuf) -> Res
     let request_id = id();
     let mut log = crate::logging::Operation::new("server", &req.kind, &request_id);
     log.context(&req.args);
+    if req.kind.starts_with("work.") {
+        let reply = handle_work(&req.kind, &req.args, work_directory.as_deref()).await;
+        log.send(&mut socket, &reply).await?;
+        return Ok(());
+    }
     if req.kind == "status" {
         let s = state.lock().await;
         let workers: Vec<Value> = s.peers.iter().map(|(id,p)| json!({"client_id":id,"instance":p.instance,"status":p.status,"sampled_at":p.seen,"active":s.active.values().find(|a| &a.client_id==id).map(|a|json!({"job_id":a.job_id,"directory":a.directory}))})).collect();
@@ -288,7 +399,7 @@ async fn handle_cli(mut socket: UnixStream, state: Shared, data: PathBuf) -> Res
         let active = selected
             .and_then(|id| s.active.values().find(|a| &a.client_id == id))
             .map(|a| json!({"job_id":a.job_id,"directory":a.directory}));
-        let value = json!({"server_capabilities":["binary_transfer_v1"],"connected":!s.peers.is_empty(),"workers":workers,"worker":peer.map(|p|&p.status),"sampled_at":peer.map(|p|p.seen),"active":active,"last":s.last});
+        let value = json!({"server_capabilities":["binary_transfer_v1"],"connected":!s.peers.is_empty(),"workers":workers,"worker":peer.map(|p|&p.status),"sampled_at":peer.map(|p|p.seen),"active":active,"last":s.last,"work_directory":work_directory,"scratch_retention_ms":crate::server_work::SCRATCH_RETENTION_MS});
         drop(s);
         log.send(&mut socket, &Reply::Status { value }).await?;
         return Ok(());

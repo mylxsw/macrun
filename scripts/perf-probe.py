@@ -93,7 +93,7 @@ with tempfile.TemporaryDirectory(prefix="mrperf-", dir="/tmp") as td:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
             udp.bind(("127.0.0.1", 0))
             port = udp.getsockname()[1]
-        spawn(["--socket", sock, "serve", "--listen", f"127.0.0.1:{port}", "--data", str(server)])
+        spawn(["--socket", sock, "serve", "--listen", f"127.0.0.1:{port}", "--data", str(server), "--work-directory", str(root)])
         wait_for(lambda: Path(sock).exists())
 
         # A valid noisy RGB PNG. This is a transport fixture, not a screen capture.

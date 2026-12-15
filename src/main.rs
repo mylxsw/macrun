@@ -46,6 +46,9 @@ enum Cmd {
         tcp_listen: Option<std::net::SocketAddr>,
         #[arg(long)]
         data: PathBuf,
+        /// Server work directory for downloads and managed scratch folders. Defaults to <data>/work.
+        #[arg(long)]
+        work_directory: Option<PathBuf>,
     },
     Worker {
         #[arg(long, required_unless_present = "connections")]
@@ -122,12 +125,25 @@ enum Cmd {
         #[arg(long, default_value_t = 1000)]
         interval_ms: u64,
     },
+    /// Create, list, or remove temporary folders in the server work directory.
+    Scratch {
+        /// Label prefix for the temporary folder.
+        #[arg(long, conflicts_with_all = ["remove", "list"])]
+        name: Option<String>,
+        /// Remove a managed scratch folder created by `macrun scratch`.
+        #[arg(long, conflicts_with = "list")]
+        remove: Option<PathBuf>,
+        /// List managed scratch folders.
+        #[arg(long)]
+        list: bool,
+    },
     Download {
         /// Keep a verified partial file and resume against the same remote version.
         #[arg(long)]
         resume: bool,
         remote: String,
-        local: PathBuf,
+        /// Local destination inside the server work directory; omit to create a managed scratch folder.
+        local: Option<PathBuf>,
     },
     Upload {
         /// Reuse this UUID to resume an interrupted binary upload.
@@ -143,6 +159,79 @@ async fn main() {
         eprintln!("{e:#}");
         std::process::exit(1);
     }
+}
+async fn download_to_local(
+    socket: &std::path::Path,
+    root: &std::path::Path,
+    client: Option<&str>,
+    remote: &str,
+    local: &std::path::Path,
+    resume: bool,
+) -> anyhow::Result<()> {
+    if let Some(parent) = local.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    if resume {
+        anyhow::ensure!(
+            macrun::transfer::capable(socket, root, client).await?,
+            "download resume requires binary-transfer peers"
+        );
+        macrun::transfer::download_resumable(socket, root, remote, local, client).await?;
+        return Ok(());
+    }
+    if macrun::transfer::capable(socket, root, client).await? {
+        let temp = local.with_extension(format!("{}.part", id()));
+        let mut file = tokio::fs::File::create(&temp).await?;
+        let result = macrun::transfer::download(
+            socket,
+            root,
+            "file.download",
+            json!({"path":remote}),
+            client,
+            &mut file,
+        )
+        .await;
+        if let Err(error) = result {
+            drop(file);
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(error);
+        }
+        file.sync_all().await?;
+        drop(file);
+        tokio::fs::rename(temp, local).await?;
+        return Ok(());
+    }
+    let temp = local.with_extension(format!("{}.part", id()));
+    let mut f = tokio::fs::File::create(&temp).await?;
+    let mut offset = 0;
+    let mut version = None;
+    loop {
+        let v = frontend::request_for(
+            socket,
+            root,
+            "file.read",
+            json!({"path":remote,"offset":offset}),
+            client,
+        )
+        .await?;
+        if version.as_ref().is_some_and(|old| old != &v["version"]) {
+            anyhow::bail!(
+                "remote file changed; partial download retained at {}",
+                temp.display()
+            );
+        }
+        version = Some(v["version"].clone());
+        f.write_all(&STANDARD.decode(v["data"].as_str().unwrap_or(""))?)
+            .await?;
+        offset = v["next_offset"].as_u64().unwrap();
+        if v["eof"] == true {
+            break;
+        }
+    }
+    f.sync_all().await?;
+    drop(f);
+    tokio::fs::rename(&temp, local).await?;
+    Ok(())
 }
 async fn entry() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -161,8 +250,20 @@ async fn entry() -> anyhow::Result<()> {
             listen,
             tcp_listen,
             data,
+            work_directory,
         } => {
-            return macrun::server::serve_with_tcp(listen, cli.socket, data, tcp_listen).await;
+            let work_directory = match work_directory {
+                Some(path) => path,
+                None => std::path::absolute(data.join("work"))?,
+            };
+            return macrun::server::serve_with_options(
+                listen,
+                cli.socket,
+                data,
+                tcp_listen,
+                Some(work_directory),
+            )
+            .await;
         }
         Cmd::Worker {
             server,
@@ -314,80 +415,93 @@ async fn entry() -> anyhow::Result<()> {
                 tokio::select! {_=tokio::time::sleep(Duration::from_millis(interval_ms))=>{},_=tokio::signal::ctrl_c()=>return Ok(())}
             }
         }
+        Cmd::Scratch { name, remove, list } => {
+            if list {
+                let result = frontend::request_for(
+                    &cli.socket,
+                    &root,
+                    "work.scratch.list",
+                    json!({}),
+                    cli.client.as_deref(),
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&result)?);
+                return Ok(());
+            }
+            if let Some(path) = remove {
+                let result = frontend::request_for(
+                    &cli.socket,
+                    &root,
+                    "work.scratch.remove",
+                    json!({"path":path.to_string_lossy()}),
+                    cli.client.as_deref(),
+                )
+                .await?;
+                println!("{}", result["path"].as_str().unwrap_or_default());
+                return Ok(());
+            }
+            let result = frontend::request_for(
+                &cli.socket,
+                &root,
+                "work.scratch.create",
+                json!({"name": name}),
+                cli.client.as_deref(),
+            )
+            .await?;
+            println!("{}", result["path"].as_str().unwrap_or_default());
+            return Ok(());
+        }
         Cmd::Download {
             remote,
             local,
             resume,
         } => {
-            if resume {
-                anyhow::ensure!(
-                    macrun::transfer::capable(&cli.socket, &root, cli.client.as_deref()).await?,
-                    "download resume requires binary-transfer peers"
+            if resume && local.is_none() {
+                anyhow::bail!(
+                    "download --resume requires an explicit local path inside the server work directory"
                 );
-                macrun::transfer::download_resumable(
-                    &cli.socket,
-                    &root,
-                    &remote,
-                    &local,
-                    cli.client.as_deref(),
-                )
-                .await?;
-                println!("{}", local.display());
-                return Ok(());
             }
-            if macrun::transfer::capable(&cli.socket, &root, cli.client.as_deref()).await? {
-                let temp = local.with_extension(format!("{}.part", id()));
-                let mut file = tokio::fs::File::create(&temp).await?;
-                let result = macrun::transfer::download(
-                    &cli.socket,
-                    &root,
-                    "file.download",
-                    json!({"path":remote}),
-                    cli.client.as_deref(),
-                    &mut file,
-                )
-                .await;
-                if let Err(error) = result {
-                    drop(file);
-                    let _ = tokio::fs::remove_file(&temp).await;
-                    return Err(error);
-                }
-                file.sync_all().await?;
-                drop(file);
-                tokio::fs::rename(temp, &local).await?;
-                println!("{}", local.display());
-                return Ok(());
-            }
-            let temp = local.with_extension(format!("{}.part", id()));
-            let mut f = tokio::fs::File::create(&temp).await?;
-            let mut offset = 0;
-            let mut version = None;
-            loop {
-                let v = frontend::request_for(
-                    &cli.socket,
-                    &root,
-                    "file.read",
-                    json!({"path":remote,"offset":offset}),
-                    cli.client.as_deref(),
-                )
-                .await?;
-                if version.as_ref().is_some_and(|old| old != &v["version"]) {
-                    anyhow::bail!(
-                        "remote file changed; partial download retained at {}",
-                        temp.display()
-                    );
-                }
-                version = Some(v["version"].clone());
-                f.write_all(&STANDARD.decode(v["data"].as_str().unwrap_or(""))?)
+            let info = frontend::request_for(
+                &cli.socket,
+                &root,
+                "work.info",
+                json!({}),
+                cli.client.as_deref(),
+            )
+            .await?;
+            let work = info["work_directory"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("server work directory is unavailable"))?;
+            let work = macrun::workspace::resolve(std::path::Path::new(work))?;
+            let local = match local {
+                Some(path) => macrun::server_work::resolve_destination(&work, &path)?,
+                None => {
+                    let name = macrun::server_work::download_name(&remote);
+                    let created = frontend::request_for(
+                        &cli.socket,
+                        &root,
+                        "work.scratch.create",
+                        json!({"name": name}),
+                        cli.client.as_deref(),
+                    )
                     .await?;
-                offset = v["next_offset"].as_u64().unwrap();
-                if v["eof"] == true {
-                    break;
+                    let scratch = created["path"]
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("invalid scratch response"))?;
+                    let scratch = macrun::workspace::resolve(std::path::Path::new(scratch))?;
+                    anyhow::ensure!(scratch.starts_with(&work), "invalid scratch path");
+                    scratch.join(name)
                 }
-            }
-            f.sync_all().await?;
-            drop(f);
-            tokio::fs::rename(&temp, &local).await?;
+            };
+            download_to_local(
+                &cli.socket,
+                &root,
+                cli.client.as_deref(),
+                &remote,
+                &local,
+                resume,
+            )
+            .await?;
             println!("{}", local.display());
             return Ok(());
         }

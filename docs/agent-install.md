@@ -171,6 +171,8 @@ Inspect existing directories/symlinks first. If content already matches, do noth
 
 The Skill is guidance, not an MCP registration mechanism. In a fresh session, invoke `/macrun` (Claude) or `$macrun` (Codex), or request a task matching its description. Do not claim host discovery was tested solely because the files exist.
 
+Server-host temporary artifacts belong in the server work directory (`work_directory` from `macrun status`, default `<data>/work`). Use `macrun scratch --name LABEL` and `macrun scratch --remove PATH` instead of `mktemp -d` in `$HOME` or `/tmp`; `macrun download` destinations are confined to the server work directory, and abandoned managed scratch folders are removed after 24 hours without modification. Existing non-managed folders outside it are not touched.
+
 ## 9. Configure and verify a source mirror
 
 Skip this step if no source project/destination is selected, and state that clearly. Use an isolated scratch mirror for connectivity tests; never select an existing worker directory for deletion-propagating sync without knowing it is the intended destination.
