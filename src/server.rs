@@ -478,7 +478,7 @@ async fn handle_cli(
                 send.reset(2u32.into()).ok();
                 recv.stop(2u32.into()).ok();
             }
-            Ok::<_, anyhow::Error>(result??)
+            result?
         }
         .await;
         state.lock().await.transfers.remove(&request_id);
