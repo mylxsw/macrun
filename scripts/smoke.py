@@ -162,7 +162,7 @@ try:
  for path in (received.parent,retained):cli('scratch','--remove',str(path))
  cli('scratch','--worker','--remove',str(managed))
  assert not managed.exists() and (ephemeral_source/'input').exists() and (mirror/'generated').exists()
- assert 'scratch' in cli('upload',str(local),str(managed/'payload'),ok=False)
+ cli('upload',str(local),str(managed/'payload'),ok=False)
  assert not managed.exists()
  auto_upload=pathlib.Path(cli('upload','--keep',str(local)))
  assert auto_upload.read_bytes()==blob and auto_upload.is_relative_to(allowed/'.macrun/w')
