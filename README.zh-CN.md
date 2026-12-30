@@ -274,6 +274,7 @@ Macrun 是一个 **已跑通的 demo**，还不是面向生产环境的远程执
 | --- | --- |
 | `make deps` | 准备 Rust/工具并下载锁定依赖 |
 | `make build-client` | 本机程序；例如 Apple Silicon 的 `dist/darwin-arm64/macrun` |
+| `make build-debug-berth` | 用 BuildBerth 槽跨干净的 Git Worktree 复用本机 Debug CLI 编译缓存 |
 | `make build-server PLATFORM=linux/amd64` | 通过 Docker 构建 Linux x86-64 程序：`dist/linux-amd64/macrun` |
 | `make build-server PLATFORM=linux/arm64` | 通过 Docker 构建 Linux ARM64 程序：`dist/linux-arm64/macrun` |
 | `make install PREFIX=/your/path` | 把本机程序安装到 `/your/path/bin/macrun` |
@@ -282,6 +283,10 @@ Macrun 是一个 **已跑通的 demo**，还不是面向生产环境的远程执
 | `make help` | 查看全部目标与可配置选项 |
 
 Linux 本机 `make build` 不需要 Docker。跨平台构建要按 **Linux 服务器的架构** 选择，再把产物复制过去安装。Docker 产物使用 Debian bookworm/glibc，不是静态 musl。`PROFILE=debug` 输出到 `dist/debug/<平台>/macrun`，中间文件保留在 `target/`。
+
+如需使用 [BuildBerth](https://github.com/mylxsw/buildberth)，先将 `buildberth` 加入 `PATH`，再在干净的 Git Worktree 中运行 `make build-debug-berth`。Cargo 将增量编译用的 `target/` 保留在槽内，成功产物写入发起构建的 Worktree 下的 `dist/debug/<平台>/macrun`。构建未提交改动或 Macrun 同步而来的普通目录时，运行 `make build PROFILE=debug`。
+
+如需跨 Worktree 复用 Macrun 安装的 Rust，将 `MACRUN_TOOLS_ROOT` 指向各 Worktree 之外的同一私有绝对路径，并在该设置下运行一次 `make deps`。若 `PATH` 已有 Rust，可通过相同的 `CARGO_HOME` 与其他 Rust 项目共用锁定的仓库依赖。
 
 `make deps` 不安装 Xcode、Docker、Python 或桌面工具。冒烟测试需要 Python 3。Mac 有 Docker 时，`make cross-smoke` 可验证 Linux **amd64** 容器与 Mac worker 的连接；fixture 测试不等于真实 GUI 验收。
 
