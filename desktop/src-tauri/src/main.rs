@@ -1134,7 +1134,8 @@ async fn exit_app(
             return Err(tr("仍有任务运行或状态未知，请确认退出。").into());
         }
         let was_desired = rt.desired_running.swap(false, Ordering::SeqCst);
-        if let Err(e) = local::request(&rt.socket, "shutdown", json!({"only_if_idle":!force})).await {
+        if let Err(e) = local::request(&rt.socket, "shutdown", json!({"only_if_idle":!force})).await
+        {
             if force {
                 // Closing the owned stdin pipe also requests a graceful worker shutdown.
                 if let Some(c) = rt.child.lock().unwrap().as_mut() {

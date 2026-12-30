@@ -68,9 +68,8 @@ pub(crate) struct IdleShutdownGuard<'a> {
     _admission: tokio::sync::MutexGuard<'a, ()>,
 }
 impl IdleShutdownGuard<'_> {
-    pub(crate) async fn pause(&self) {
-        self.engine.policy.lock().await.paused = true;
-        self.engine.changed();
+    pub(crate) async fn commit(&self) {
+        self.engine.close_admission().await;
     }
 }
 #[derive(Default)]
