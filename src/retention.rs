@@ -408,6 +408,19 @@ pub fn task_storage(
         else {
             continue;
         };
+        // Artifact transfer renews the collection window before streaming.
+        // Read under the cleanup lease so an arriving download either renews
+        // the window first or waits for this sweep to finish.
+        let artifact_directory = task.path.join("artifacts");
+        if std::fs::symlink_metadata(artifact_directory)
+            .ok()
+            .filter(|meta| meta.is_dir())
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .is_some_and(|modified| modified.as_millis() >= u128::from(budget_cutoff))
+        {
+            continue;
+        }
         let had_workspace = std::fs::symlink_metadata(&task.workspace).is_ok_and(|m| m.is_dir());
         let result = (|| -> Result<()> {
             let record = &task.record;

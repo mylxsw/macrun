@@ -18,8 +18,8 @@ transport=os.environ.get("MACRUN_TEST_TRANSPORT","quic")
 def spawn(args):
  f=open(root/f'process-{len(children)}.log','w');logs.append(f)
  p=subprocess.Popen([str(binary),*args],stdout=f,stderr=f);children.append(p);return p
-def cli(*args,ok=True):
- p=subprocess.run([*base,*args],capture_output=True,text=True,timeout=45)
+def cli(*args,ok=True,workspace=source):
+ p=subprocess.run([*base[:-1],str(workspace),*args],capture_output=True,text=True,timeout=45)
  if ok:assert p.returncode==0,(args,p.stdout,p.stderr)
  else:assert p.returncode!=0,(args,p.stdout);return p.stderr
  return p.stdout.strip()
@@ -112,6 +112,96 @@ try:
   time.sleep(.1)
  else:raise AssertionError('server performance report was not merged on worker')
  assert any(r['metrics'].get('transport')==('quic' if transport=='quic' else 'tcp_tls') for r in sync_records)
+ # One-shot sync, upload, shell output and download share an explicit managed workspace.
+ ephemeral_source=source/'one-shot';ephemeral_source.mkdir()
+ (ephemeral_source/'input').write_text('synced')
+ ephemeral=json.loads(cli('sync','--keep-workspace',workspace=ephemeral_source))
+ managed=pathlib.Path(ephemeral['workspace_root'])
+ assert ephemeral['managed_workspace'] and managed.is_relative_to(allowed/'.macrun/w')
+ assert not (ephemeral_source/'.macrun').exists() and (managed/'input').read_text()=='synced'
+ cli('upload',str(local),str(managed/'payload'))
+ held_task=call('exec.start',workspace_root=str(managed),generation=ephemeral['generation'],
+                command='cat input > output; test -f payload; touch running; sleep 10')['task_id']
+ for _ in range(100):
+  if (managed/'running').exists():break
+  time.sleep(.05)
+ else:raise AssertionError('managed command did not start')
+ assert 'busy' in cli('scratch','--worker','--remove',str(managed),ok=False)
+ call('task.cancel',task_id=held_task)
+ terminal=done(held_task)
+ assert terminal['status']=='cancelled' and terminal['arguments']['cwd']==str(managed)
+ received=pathlib.Path(cli('download','--keep',str(managed/'output')))
+ assert received.read_text()=='synced'
+ assert cli('scratch','--run','test "$PWD" = "$MACRUN_WORKSPACE"; cat output','--in',str(received.parent))=='synced'
+ isolate=r"""test "$PWD" = "$MACRUN_WORKSPACE" &&
+  case "$HOME" in "$PWD"/*) ;; *) exit 41 ;; esac &&
+  printf private > "$HOME/evidence" && printf relative > output &&
+  f=$(mktemp "$TMPDIR/probe.XXXXXXXX") && test -f "$f" &&
+  case "$f" in "$TMPDIR"/*) ;; *) exit 42 ;; esac &&
+  case "$TMPDIR" in "$PWD"/*) printf isolated ;; *) exit 43 ;; esac"""
+ assert cli('scratch','--run',isolate)=='isolated'
+ sandboxed=call('exec.start',command=isolate,env={'TMPDIR':str(root),'HOME':str(root)})
+ assert done(sandboxed['task_id'])['output']['text']=='isolated'
+ isolated_dir=pathlib.Path(sandboxed['managed_workspace']['path'])
+ assert (isolated_dir/'output').read_text()=='relative'
+ assert (isolated_dir/'.macrun/h/evidence').read_text()=='private'
+ assert len(list((isolated_dir/'.macrun/t').glob('probe.*')))==1
+ assert not (root/'evidence').exists()
+ missing=isolated_dir/'missing'
+ absent=done(call('exec.start',cwd=str(missing),command='touch unexpected')['task_id'])
+ assert absent['status']=='failed' and not missing.exists() and not (allowed/'unexpected').exists()
+ shared=allowed/'cache';shared.mkdir()
+ cached=call('exec.start',command='printf shared > "$XDG_CACHE_HOME/cache-file"',env={'XDG_CACHE_HOME':str(shared)})
+ assert done(cached['task_id'])['status']=='succeeded' and (shared/'cache-file').read_text()=='shared'
+ cli('scratch','--worker','--remove',str(isolated_dir))
+ cli('scratch','--worker','--remove',cached['managed_workspace']['path'])
+ assert (shared/'cache-file').read_text()=='shared'
+ failed_scratch=cli('scratch','--run','printf partial > debug; exit 7',ok=False)
+ retained=pathlib.Path(failed_scratch.strip().rsplit(' at ',1)[1])
+ assert (retained/'debug').read_text()=='partial'
+ for path in (received.parent,retained):cli('scratch','--remove',str(path))
+ cli('scratch','--worker','--remove',str(managed))
+ assert not managed.exists() and (ephemeral_source/'input').exists() and (mirror/'generated').exists()
+ cli('upload',str(local),str(managed/'payload'),ok=False)
+ assert not managed.exists()
+ auto_upload=pathlib.Path(cli('upload','--keep',str(local)))
+ assert auto_upload.read_bytes()==blob and auto_upload.is_relative_to(allowed/'.macrun/w')
+ cli('scratch','--worker','--remove',str(auto_upload.parent))
+ assert not auto_upload.exists() and local.read_bytes()==blob
+ default_job=json.loads(cli('exec','--output','report','printf "%s" "$MACRUN_WORKSPACE" > report; exit 7'))
+ failed=done(default_job['task_id']);failed_dir=pathlib.Path(failed['managed_workspace']['path'])
+ assert failed['status']=='failed' and failed['managed_workspace']['keep']
+ assert failed['result']['workspace']==str(failed_dir) and (failed_dir/'report').read_text()==str(failed_dir)
+ cli('scratch','--worker','--remove',str(failed_dir))
+ assert 'watch requires' in cli('sync','--watch',ok=False,workspace=ephemeral_source)
+ print('PASS: managed sync/upload/exec/download, active removal blocked, partial output retained, explicit collection, local shell cwd')
+ # Drain an actual binary response across SIGTERM while the worker is paused.
+ drain_source=mirror/'drain-source'
+ drain_bytes=b'macrun-download-drain'*250000
+ drain_source.write_bytes(drain_bytes)
+ control('pause',paused=True)
+ assert 'paused' in cli('exec','--cwd',str(mirror),'true',ok=False)
+ with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as down:
+  down.settimeout(20);down.connect(sock)
+  def read_exact(size):
+   chunks=bytearray()
+   while len(chunks)<size:
+    block=down.recv(size-len(chunks));assert block,'truncated download';chunks.extend(block)
+   return bytes(chunks)
+  def read_frame():return json.loads(read_exact(struct.unpack('>I',read_exact(4))[0]))
+  request=json.dumps({'kind':'file.download','workspace':str(source),'args':{'path':str(drain_source)}}).encode()
+  down.sendall(struct.pack('>I',len(request))+request)
+  assert read_frame()['value']['size']==len(drain_bytes)
+  active=call('status')
+  assert active['active']['kind']=='file.download' and active['active_transfers'][0]['kind']=='file.download'
+  srv.terminate()
+  time.sleep(.1);assert srv.poll() is None,'server stopped before draining download'
+  assert read_exact(len(drain_bytes))==drain_bytes
+  assert read_frame()['value']['bytes']==len(drain_bytes)
+ srv.wait(timeout=10)
+ srv=spawn(srvargs);ready()
+ control('pause',paused=False)
+ print('PASS: paused Worker download, active transfer visible on Server, SIGTERM drains the full response')
  print('PASS: worker metrics, declared output sizes, actual transfer bytes, and server report merge')
  call('file.write',path=str(mirror/'text'),text='abcdef')
  assert call('file.read',path=str(mirror/'text'),offset=2,length=3,text=True)['text']=='cde'
@@ -146,7 +236,11 @@ try:
  def rpc(method,params={}):
   client.stdin.write(json.dumps({'jsonrpc':'2.0','id':1,'method':method,'params':params})+'\n');client.stdin.flush();return json.loads(client.stdout.readline())
  assert rpc('initialize',{'protocolVersion':'2025-03-26'})['result']['capabilities']['tools']=={}
- assert len(rpc('tools/list')['result']['tools'])==15
+ assert any(t['name']=='workspace_scratch' for t in rpc('tools/list')['result']['tools'])
+ scratch_rpc=rpc('tools/call',{'name':'workspace_scratch','arguments':{'host':'worker','action':'create','name':'mcp'}})
+ scratch_path=json.loads(scratch_rpc['result']['content'][0]['text'])['path']
+ assert pathlib.Path(scratch_path).is_dir()
+ cli('scratch','--worker','--remove',scratch_path)
  out=rpc('tools/call',{'name':'file_image','arguments':{'path':str(mirror/'shot.png')}})
  assert any(c['type']=='image' for c in out['result']['content'])
  out=rpc('tools/call',{'name':'task_get','arguments':{'task_id':mcp()}})
@@ -155,12 +249,28 @@ try:
  done(tid);out=rpc('tools/call',{'name':'task_get','arguments':{'task_id':tid}})
  assert any(c['type']=='image' for c in out['result']['content'])
  client.stdin.close();client.wait(timeout=5)
- # Worker restart does not replay an accepted/running job.
- task=submit('echo started; sleep 20; echo should-not-run >> restart-count')
+ # Restart recovers an interrupted command and sweeps only expired, unheld scratch.
+ def age(dir):
+  old=time.time()-3*86400
+  marker=dir/'.macrun-scratch.json'
+  data=json.loads(marker.read_text());data['created_at']=int(old*1000)
+  marker.write_text(json.dumps(data))
+  for item in sorted(dir.rglob('*'),reverse=True):os.utime(item,(old,old),follow_symlinks=False)
+  os.utime(dir,(old,old))
+ expired_host=pathlib.Path(cli('scratch'))
+ expired_worker=pathlib.Path(cli('scratch','--worker'))
+ kept_worker=pathlib.Path(cli('scratch','--worker','--keep'))
+ (kept_worker/'uncollected').write_text('keep')
+ age(expired_host);age(expired_worker.parent);age(kept_worker.parent)
+ isolated=call('exec.start',command='echo started; sleep 60; echo should-not-run >> restart-count',keep_workspace=True)
+ task=isolated['task_id'];running_dir=pathlib.Path(isolated['managed_workspace']['path'])
+ journal=worker/'tasks'/task/'process.json'
  for _ in range(50):
-  if call('task.get',task_id=task).get('output',{}).get('text'):break
+  if call('task.get',task_id=task).get('output',{}).get('text') and journal.exists():break
   time.sleep(.05)
+ else:raise AssertionError('restart fixture command did not start')
  wrk.kill();wrk.wait();wrk=spawn(wrkargs)
+ srv.kill();srv.wait();srv=spawn(srvargs);ready()
  # Wait until the NEW worker answers, not just stale connected status.
  for _ in range(180):
   try:
@@ -169,7 +279,26 @@ try:
   except Exception:pass
   time.sleep(.1)
  else:raise AssertionError('restart did not mark unknown')
- assert not (mirror/'restart-count').exists()
+ assert not (running_dir/'restart-count').exists() and running_dir.is_dir()
+ assert not expired_worker.exists() and not expired_host.exists()
+ assert (kept_worker/'uncollected').read_text()=='keep'
+ assert journal.exists(), 'first recovery must retain evidence of the interrupted process tree'
+ cli('scratch','--worker','--remove',str(running_dir),ok=False)
+ assert running_dir.is_dir()
+ # Reopen the same worker state after the first recovery signalled the
+ # process tree. Only a successful recovery may remove its journal.
+ wrk.terminate();wrk.wait(timeout=15);wrk=spawn(wrkargs)
+ for _ in range(180):
+  if not journal.exists():
+   try:
+    v=call('task.get',task_id=task)
+    if v['status']=='unknown' and v['recovery'] is None:break
+   except Exception:pass
+  time.sleep(.1)
+ else:raise AssertionError('second restart could not verify process-tree cleanup')
+ for path in (kept_worker,running_dir):cli('scratch','--worker','--remove',str(path))
+ assert not running_dir.exists()
+ print('PASS: restart recovery protects unresolved process trees, second restart verifies release, startup expiry and held outputs')
 
  # A saved legacy policy cannot override the worker's fixed work directory.
  preserved=control('safety',restrict_paths=False,roots=[str(root)])
@@ -192,7 +321,10 @@ try:
  launched=json.loads(cli('exec','--cwd','project','pwd'))
  assert done(launched['task_id'])['output']['text'].strip()==str(project)
  launched=json.loads(cli('exec','pwd'))
- assert done(launched['task_id'])['output']['text'].strip()==str(allowed)
+ allocated=pathlib.Path(launched['managed_workspace']['path'])
+ assert allocated.is_relative_to(allowed/'.macrun/w')
+ assert done(launched['task_id'])['output']['text'].strip()==str(allocated)
+ cli('scratch','--worker','--remove',str(allocated))
  assert 'path_denied' in cli('exec','--cwd',str(root),'touch rejected',ok=False)
  assert not (root/'rejected').exists()
  assert 'path_denied' in cli('call','file.write','--args',json.dumps({'path':str(root/'rejected'),'text':'bad'}),ok=False)

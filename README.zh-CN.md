@@ -221,7 +221,7 @@ macrun download /tmp/report.txt          # 在服务器端工作目录中创建�
 macrun upload ./input.zip /tmp/input.zip
 ```
 
-服务器端的 `macrun serve` 使用独立的工作目录（默认 `<data>/work`，可通过 `--work-directory` 指定）。`macrun download` 的本地目标只能位于该工作目录内：相对路径按工作目录解析，之外绝对路径会被拒绝；省略 `LOCAL` 时会创建受管临时目录。临时评审、下载或证据目录请使用 `macrun scratch --name LABEL` 创建，并在任务结束时用 `macrun scratch --remove PATH` 删除；闲置超过 24 小时的受管临时目录会自动清理。工作目录中不由 Macrun 管理的文件以及其他服务器目录不会被删除。详见[运维手册](docs/operations.md#server-work-directory)。
+未配置 `remote_root` 的一次性同步，以及省略 `cwd` 和 `workspace_root` 的命令，使用 Worker 受管工作区。同步返回 `workspace_root`，命令返回 `managed_workspace.path`。跨上传、同步和构建复用临时目录时用 `macrun scratch --worker --keep`，持久项目使用显式 `remote_root`。Server 上用 `macrun scratch --run 'COMMAND'` 在受管目录解压、审阅或构建，命令成功后回收新建的目录。下载目标位于 Server 工作目录内（默认 `<data>/work`），省略 `LOCAL` 时返回临时文件的绝对路径。需要等收取的产物用 `download --keep` 保留，确认成果后在对应主机侧回收。普通受管目录闲置 24 小时后自动清理。详见[运维手册](docs/operations.md#server-work-directory)。
 
 Agent 也可以通过 `file_image` 读取 Mac 上的 PNG/JPEG。图片必须已经存在，这个工具本身不负责截图。
 

@@ -171,7 +171,7 @@ Inspect existing directories/symlinks first. If content already matches, do noth
 
 The Skill is guidance, not an MCP registration mechanism. In a fresh session, invoke `/macrun` (Claude) or `$macrun` (Codex), or request a task matching its description. Do not claim host discovery was tested solely because the files exist.
 
-Server-host temporary artifacts belong in the server work directory (`work_directory` from `macrun status`, default `<data>/work`). Use `macrun scratch --name LABEL` and `macrun scratch --remove PATH` instead of `mktemp -d` in `$HOME` or `/tmp`; `macrun download` destinations are confined to the server work directory, and abandoned managed scratch folders are removed after 24 hours without modification. Existing non-managed folders outside it are not touched.
+Use the managed workspace returned by Macrun for one-shot commands and syncs. Run `macrun scratch --worker --keep` when uploads, sync and builds need the same Worker folder. Run server-host extraction and review through `macrun scratch --run 'COMMAND'`. Use `macrun download --keep REMOTE` for artifacts that must wait for collection, then use the matching `scratch --remove` command after verifying the result. Unheld folders expire after 24 idle hours. See [the operations guide](operations.md#server-work-directory).
 
 ## 9. Configure and verify a source mirror
 

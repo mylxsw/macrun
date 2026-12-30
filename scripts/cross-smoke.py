@@ -22,7 +22,7 @@ def wait(task):
 wrk=None;log=None;started=False
 try:
  run([str(binary),'init','--data',str(server)])
- run(['docker','run','--rm','-d','--platform','linux/amd64','--name',name,'-p',f'127.0.0.1:{port}:7443/udp','-v',f'{server}:/state','-v',f'{source}:/source:ro',image,'serve','--data','/state'])
+ run(['docker','run','--rm','-d','--platform','linux/amd64','--cpus','2','--memory','2g','--name',name,'-p',f'127.0.0.1:{port}:7443/udp','-v',f'{server}:/state','-v',f'{source}:/source:ro',image,'serve','--data','/state'])
  started=True
  log=open(root/'worker.log','w');wrk=subprocess.Popen([str(binary),'worker','--server',f'127.0.0.1:{port}','--cert',str(server/'cert.der'),'--token-file',str(server/'token'),'--data',str(worker),'--work-directory',str(root),'--config',str(cfg)],stdout=log,stderr=log)
  for _ in range(100):
@@ -40,6 +40,18 @@ try:
  assert run(['docker','exec',name,'cat','/source/uncommitted.txt'])=='Linux source v2'
  result=json.loads(run(['docker','exec',name,'macrun','--workspace','/source','sync']))
  assert result['sync']['files']==1 and (mirror/'uncommitted.txt').read_text()=='Linux source v2'
+ # Run both workspace entry points through the delivered Linux CLI and server.
+ run(['docker','exec',name,'macrun','scratch','--run','test "$PWD" = "$MACRUN_WORKSPACE" && printf server > result'])
+ managed=call('workspace.scratch.create',keep=True)['path']
+ result=json.loads(run(['docker','exec',name,'macrun','--workspace','/source','sync','--workspace-root',managed]))
+ assert result['workspace_root']==managed
+ task=call('exec.start',request_id=str(uuid.uuid4()),command='cat uncommitted.txt > result',workspace_root=managed,generation=result['generation'])['task_id']
+ assert wait(task)['status']=='succeeded'
+ local=run(['docker','exec',name,'macrun','download','--keep',managed+'/result'])
+ assert run(['docker','exec',name,'cat',local])=='Linux source v2'
+ call('workspace.scratch.remove',path=managed)
+ call('work.scratch.remove',path=str(pathlib.PurePosixPath(local).parent))
+ print('PASS: Linux amd64 managed server scratch and artifact return from a managed Mac worker build')
  discovery=call('mcp.tools',server='fixture')
  task=call('mcp.call',request_id=str(uuid.uuid4()),server='fixture',session=discovery['session'],tool='observe',arguments={'text':'跨平台'})['task_id']
  v=wait(task);assert v['result']['result']['content'][1]['type']=='image'

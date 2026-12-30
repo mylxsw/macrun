@@ -37,7 +37,8 @@ impl ConnectionState {
     }
 }
 pub async fn request(socket: &Path, action: &str, args: Value) -> Result<Value> {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    let timeout = if action == "shutdown" { 30 } else { 15 };
+    tokio::time::timeout(Duration::from_secs(timeout), async {
         let mut stream = UnixStream::connect(socket).await?;
         wire::send(&mut stream, &json!({"action":action,"args":args})).await?;
         let v: Value = wire::recv(&mut stream).await?;
@@ -390,15 +391,27 @@ async fn dispatch(
             guards.push(c.engine.reserve_idle_shutdown().await?);
         }
         for guard in &guards {
-            guard.pause().await;
+            guard.commit().await;
         }
         drop(guards);
+    }
+    if action == "shutdown" {
+        for connection in &targets {
+            connection.engine.stop_admission().await;
+        }
+        let results =
+            futures_util::future::join_all(targets.iter().map(|c| c.engine.shutdown())).await;
+        shutdown.cancel();
+        for result in results {
+            result?;
+        }
+        return Ok(json!({"stopped":true}));
     }
     let mut result = json!({});
     let mut errors = Vec::new();
     let mut prune_results = Vec::new();
     for c in targets {
-        match dispatch_one(&c.engine, action, &args, shutdown).await {
+        match dispatch_one(&c.engine, action, &args).await {
             Ok(value) => {
                 result = value;
                 result["connection_id"] = json!(c.id);
@@ -430,12 +443,7 @@ async fn dispatch(
     }
     Ok(result)
 }
-async fn dispatch_one(
-    engine: &Arc<Engine>,
-    action: &str,
-    a: &Value,
-    shutdown: &CancellationToken,
-) -> Result<Value> {
+async fn dispatch_one(engine: &Arc<Engine>, action: &str, a: &Value) -> Result<Value> {
     match action {
         "self_test" => engine.self_test().await,
         "prune" => engine.prune_history().await,
@@ -503,11 +511,6 @@ async fn dispatch_one(
         "stop_all" => engine.set_policy(None, None, true).await,
         "cancel" => engine.handle("task.cancel", a.clone()).await,
         "tools" => engine.handle("mcp.tools", a.clone()).await,
-        "shutdown" => {
-            engine.shutdown().await?;
-            shutdown.cancel();
-            Ok(json!({"stopped":true}))
-        }
         _ => bail!("unsupported local action"),
     }
 }
@@ -611,6 +614,83 @@ mod multi_tests {
             );
         }
     }
+    #[tokio::test]
+    async fn paused_worker_keeps_artifact_downloads_available_and_drains_them_on_exit() {
+        use tokio::io::AsyncReadExt;
+        let root = tempfile::tempdir().unwrap();
+        let engine = Engine::open(
+            root.path().to_path_buf(),
+            crate::config::WorkerConfig::default(),
+        )
+        .unwrap();
+        let task_id = crate::model::id();
+        let data = vec![42u8; 128 * 1024];
+        let artifact_id = blake3::hash(&data).to_hex().to_string();
+        let task_dir = engine.directory(&task_id).unwrap();
+        let path = crate::artifact::path(&task_dir, &artifact_id).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &data).unwrap();
+        let old = crate::model::now() - 45 * 86_400_000;
+        std::fs::File::open(path.parent().unwrap())
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_millis(old))
+            .unwrap();
+        wire::atomic_json(&task_dir.join("result.json"), &json!({
+            "task_id":task_id,"kind":"mcp.call","status":"succeeded","started_at":old,"ended_at":old,
+        })).unwrap();
+        engine.set_policy(Some(true), None, false).await.unwrap();
+        assert!(
+            engine
+                .handle("exec.start", json!({"cwd":root.path(),"command":"true"}))
+                .await
+                .is_err()
+        );
+
+        // Backpressure keeps this transfer live during cleanup and idle-only exit.
+        let (mut reader, mut writer) = tokio::io::duplex(512);
+        let download_engine = engine.clone();
+        let args = json!({"task_id":task_id,"artifact_id":artifact_id});
+        let transfer = tokio::spawn(async move {
+            crate::transfer::serve(
+                "artifact.download",
+                &args,
+                &mut tokio::io::empty(),
+                &mut writer,
+                &download_engine,
+            )
+            .await
+        });
+        assert_eq!(
+            crate::transfer::response(&mut reader).await.unwrap()["size"],
+            data.len()
+        );
+        assert_eq!(engine.active_count().await, 1);
+        assert!(engine.reserve_idle_shutdown().await.is_err());
+        engine.prune_history().await.unwrap();
+        assert!(path.exists());
+        assert!(engine.local_task_storage(&task_id, true).await.is_err());
+
+        let shutdown_engine = engine.clone();
+        let shutdown = tokio::spawn(async move { shutdown_engine.shutdown().await });
+        tokio::task::yield_now().await;
+        assert!(!shutdown.is_finished());
+        let mut received = vec![0; data.len()];
+        reader.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, data);
+        assert_eq!(
+            crate::transfer::response(&mut reader).await.unwrap()["hash"],
+            artifact_id
+        );
+        assert!(transfer.await.unwrap().unwrap());
+        shutdown.await.unwrap().unwrap();
+        engine.prune_history().await.unwrap();
+        assert!(
+            path.exists(),
+            "recently offered artifact must survive the retry window"
+        );
+        assert!(engine.begin_download("artifact.download").await.is_err());
+    }
+
     #[tokio::test]
     async fn merged_history_paginates_equal_timestamps_without_gaps_and_filters_sources() {
         let root = tempfile::tempdir().unwrap();

@@ -23,7 +23,19 @@ pub fn resolve(path: &Path) -> Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
     let mut ancestor = absolute.as_path();
     let mut suffix = Vec::new();
-    while !ancestor.exists() {
+    loop {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        anyhow::ensure!(
+            !matches!(
+                ancestor.components().next_back(),
+                Some(std::path::Component::ParentDir)
+            ),
+            "cannot resolve parent traversal through a missing directory"
+        );
         suffix.push(
             ancestor
                 .file_name()

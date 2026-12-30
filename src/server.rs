@@ -25,12 +25,16 @@ struct Active {
     key: String,
     job_id: String,
     directory: PathBuf,
+    journal: PathBuf,
+    source: Option<Arc<crate::server_work::ScratchUse>>,
     reply: broadcast::Sender<Reply>,
 }
 #[derive(Default)]
 struct State {
     peers: BTreeMap<String, Peer>,
     active: BTreeMap<String, Active>,
+    transfers: BTreeMap<String, Value>,
+    draining: bool,
     last: Option<Value>,
 }
 type Shared = Arc<Mutex<State>>;
@@ -58,7 +62,7 @@ pub async fn serve_with_options(
             anyhow::ensure!(path.is_absolute(), "server work directory must be absolute");
             std::fs::create_dir_all(&path)?;
             let path = std::fs::canonicalize(&path)?;
-            crate::server_work::prepare(&path)?;
+            crate::server_work::Scratch::server(&path).prepare()?;
             Some(path)
         }
         None => None,
@@ -117,6 +121,7 @@ pub async fn serve_with_options(
         json!({"address":endpoint.local_addr()?.to_string(),"socket":socket,"work_directory":work_directory}),
     );
     let mut cleanup = tokio::time::interval(Duration::from_secs(3600));
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         tokio::select! {
             _=cleanup.tick()=>{
@@ -124,10 +129,10 @@ pub async fn serve_with_options(
                 tokio::spawn(async move {let _=crate::wire::blocking(move||crate::retention::sync_jobs(&d,now().saturating_sub(30*86_400_000))).await;});
                 if let Some(work)=work_directory.clone() {
                     tokio::spawn(async move {
-                        let report=crate::wire::blocking(move||crate::server_work::sweep(&work,now())).await;
+                        let report=crate::wire::blocking(move||crate::server_work::Scratch::server(&work).sweep(now(),&[])).await;
                         match report {
                             Ok(Ok(value))=>{
-                                if value["removed"].as_u64().unwrap_or(0)>0 {
+                                if value["removed"] != 0 || value["errors"] != 0 {
                                     crate::logging::event("server","work_cleanup",json!({"status":"succeeded","removed":value["removed"],"reclaimed_bytes":value["reclaimed_bytes"],"errors":value["errors"]}));
                                 }
                             }
@@ -144,8 +149,22 @@ pub async fn serve_with_options(
             incoming=endpoint.accept()=>{if let Some(incoming)=incoming {let s=state.clone();let t=token.clone();let d=data.clone();tokio::spawn(async move {if register(incoming,s,t,d).await.is_err() {crate::logging::event("server", "connection_error", json!({"status":"failed"}));}});}},
             accepted=local.accept()=>{let (stream,_)=accepted?;let s=state.clone();let d=data.clone();let w=work_directory.clone();tokio::spawn(async move {if handle_cli(stream,s,d,w).await.is_err(){crate::logging::event("server", "cli_error", json!({"status":"failed","reason":"request_decode_or_transport_failed"}));}});},
             _=tokio::signal::ctrl_c()=>break,
+            _=terminate.recv()=>break,
         }
     }
+    state.lock().await.draining = true;
+    let _ = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            {
+                let state = state.lock().await;
+                if state.transfers.is_empty() && state.active.is_empty() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
     endpoint.close(0u32.into(), b"server shutdown");
     Ok(())
 }
@@ -308,53 +327,19 @@ async fn handle_work(kind: &str, args: &Value, work_directory: Option<&std::path
             }),
         };
     }
-    let result = match kind {
-        "work.scratch.create" => {
-            let name = match args.get("name") {
-                Some(Value::String(name)) => Some(name.clone()),
-                Some(Value::Null) | None => None,
-                Some(_) => {
-                    return Reply::Error {
-                        error: Fault::new("invalid_argument", "name must be a string"),
-                    };
-                }
-            };
-            let dir = dir.to_path_buf();
-            let timestamp = now();
-            crate::wire::blocking(move || {
-                crate::server_work::create(&dir, name.as_deref(), timestamp)
-            })
-            .await
-            .and_then(|result| result)
-        }
-        "work.scratch.remove" => {
-            let Some(path) = args.get("path").and_then(Value::as_str) else {
-                return Reply::Error {
-                    error: Fault::new("invalid_argument", "path must be a string"),
-                };
-            };
-            let dir = dir.to_path_buf();
-            let path = PathBuf::from(path);
-            crate::wire::blocking(move || crate::server_work::remove(&dir, &path))
-                .await
-                .and_then(|result| result)
-        }
-        "work.scratch.list" => {
-            let dir = dir.to_path_buf();
-            crate::wire::blocking(move || crate::server_work::list(&dir))
-                .await
-                .and_then(|result| result)
-        }
-        _ => {
-            return Reply::Error {
-                error: Fault::new("invalid_argument", "unknown work operation"),
-            };
-        }
-    };
+    let scratch = crate::server_work::Scratch::server(dir);
+    let operation = kind.strip_prefix("work.scratch.").unwrap_or("").to_owned();
+    let args = args.clone();
+    let result = crate::wire::blocking(move || scratch.operate(&operation, &args, &[]))
+        .await
+        .and_then(|result| result);
     match result {
         Ok(value) => Reply::Status { value },
         Err(error) => Reply::Error {
-            error: Fault::new("work_failed", format!("{error:#}")),
+            error: error
+                .downcast_ref::<Fault>()
+                .cloned()
+                .unwrap_or_else(|| Fault::new("work_failed", format!("{error:#}"))),
         },
     }
 }
@@ -396,10 +381,20 @@ async fn handle_cli(
             }
         });
         let peer = selected.and_then(|id| s.peers.get(id));
-        let active = selected
-            .and_then(|id| s.active.values().find(|a| &a.client_id == id))
-            .map(|a| json!({"job_id":a.job_id,"directory":a.directory}));
-        let value = json!({"server_capabilities":["binary_transfer_v1"],"connected":!s.peers.is_empty(),"workers":workers,"worker":peer.map(|p|&p.status),"sampled_at":peer.map(|p|p.seen),"active":active,"last":s.last,"work_directory":work_directory,"scratch_retention_ms":crate::server_work::SCRATCH_RETENTION_MS});
+        let transfers: Vec<_> = s.transfers.values().collect();
+        let active = selected.and_then(|id| {
+            s.active
+                .values()
+                .find(|a| &a.client_id == id)
+                .map(|a| json!({"job_id":a.job_id,"directory":a.directory}))
+                .or_else(|| {
+                    transfers
+                        .iter()
+                        .find(|t| t["client_id"] == id.as_str())
+                        .map(|t| (*t).clone())
+                })
+        });
+        let value = json!({"server_capabilities":["binary_transfer_v1",crate::server_work::MANAGED_WORKSPACE],"connected":!s.peers.is_empty(),"workers":workers,"worker":peer.map(|p|&p.status),"sampled_at":peer.map(|p|p.seen),"active":active,"active_transfers":transfers,"draining":s.draining,"last":s.last,"work_directory":work_directory,"scratch_retention_ms":crate::server_work::SCRATCH_RETENTION_MS});
         drop(s);
         log.send(&mut socket, &Reply::Status { value }).await?;
         return Ok(());
@@ -440,41 +435,79 @@ async fn handle_cli(
         }
     };
     if crate::transfer::supported(&req.kind) {
-        let peer = state
-            .lock()
-            .await
-            .peers
-            .get(&client_id)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("worker offline"))?;
-        let kind = req.kind.clone();
-        let (mut send, mut recv) = peer.connection.open_bi().await?;
-        send.set_priority(-1)?;
-        let task = Task {
-            job_id: request_id,
-            request: req,
-            project: Project::default(),
-            manifest: None,
+        let mut shared = state.lock().await;
+        let peer = if shared.draining {
+            None
+        } else {
+            shared.peers.get(&client_id).cloned()
         };
-        wire::send(&mut send, &task).await?;
-        let r = tokio::time::timeout(
-            Duration::from_secs(3600),
-            crate::transfer::relay(&mut socket, &mut send, &mut recv, &kind),
-        )
-        .await;
-        match r {
-            Ok(Ok(true)) => log.status("succeeded"),
-            _ => {
+        let Some(peer) = peer else {
+            let error = if shared.draining {
+                Fault::new("busy", "server is shutting down")
+            } else {
+                Fault::new("worker_offline", "worker is not connected")
+            };
+            drop(shared);
+            log.send(&mut socket, &Reply::Error { error }).await?;
+            return Ok(());
+        };
+        shared.transfers.insert(
+            request_id.clone(),
+            json!({
+                "job_id":request_id,"client_id":client_id,"kind":req.kind,"started_at":now()
+            }),
+        );
+        drop(shared);
+        let result = async {
+            let kind = req.kind.clone();
+            let (mut send, mut recv) = peer.connection.open_bi().await?;
+            send.set_priority(-1)?;
+            let task = Task {
+                job_id: request_id.clone(),
+                request: req,
+                project: Project::default(),
+                manifest: None,
+            };
+            wire::send(&mut send, &task).await?;
+            let result = tokio::time::timeout(
+                Duration::from_secs(3600),
+                crate::transfer::relay(&mut socket, &mut send, &mut recv, &kind),
+            )
+            .await;
+            if !matches!(result, Ok(Ok(true))) {
                 send.reset(2u32.into()).ok();
                 recv.stop(2u32.into()).ok();
-                log.status("failed");
             }
+            result?
         }
+        .await;
+        state.lock().await.transfers.remove(&request_id);
+        log.status(if matches!(result, Ok(true)) {
+            "succeeded"
+        } else {
+            "failed"
+        });
         return Ok(());
     }
     if req.kind != "sync" {
         let peer = state.lock().await.peers.get(&client_id).cloned();
         let reply = if let Some(peer) = peer {
+            if req.kind == "exec.start"
+                && req.args["keep_workspace"] == true
+                && !supports_managed_workspace(&peer)
+            {
+                log.send(
+                    &mut socket,
+                    &Reply::Error {
+                        error: Fault::new(
+                            "invalid_config",
+                            "keep_workspace requires an updated worker",
+                        ),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
             let task_request_id = req.args.get("request_id").cloned();
             let operation = async {
                 let (mut send, mut recv) = peer.connection.open_bi().await?;
@@ -511,15 +544,80 @@ async fn handle_cli(
         log.send(&mut socket, &reply).await?;
         return Ok(());
     }
-    let project = match Project::load(&req.workspace) {
+    let mut project = match Project::load(&req.workspace) {
         Ok(p) => p,
         Err(error) => {
             log.send(&mut socket, &Reply::Error { error }).await?;
             return Ok(());
         }
     };
-    let active_key = format!("{client_id}:{}", project.remote_root);
+    if let Some(root) = req.args.get("workspace_root") {
+        match root.as_str().filter(|path| !path.is_empty()) {
+            Some(path) => project.remote_root = path.to_owned(),
+            None => {
+                log.send(
+                    &mut socket,
+                    &Reply::Error {
+                        error: Fault::new(
+                            "invalid_argument",
+                            "workspace_root must be a nonempty worker path",
+                        ),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+    }
+    if req.args["watch"] == true && project.remote_root.is_empty()
+        || req.args["keep_workspace"] == true && !project.remote_root.is_empty()
+    {
+        log.send(&mut socket, &Reply::Error {
+            error: Fault::new("invalid_config", "watch requires a fixed remote_root; keep_workspace requires an automatically allocated workspace"),
+        }).await?;
+        return Ok(());
+    }
+    let source_guard = match work_directory
+        .as_deref()
+        .map(|work| crate::server_work::Scratch::server(work).pin(&req.workspace))
+        .transpose()
+    {
+        Ok(guard) => guard.flatten(),
+        Err(error) => {
+            log.send(
+                &mut socket,
+                &Reply::Error {
+                    error: error
+                        .downcast_ref::<Fault>()
+                        .cloned()
+                        .unwrap_or_else(|| Fault::new("work_failed", error.to_string())),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    if source_guard.is_some() {
+        project.exclude.push(crate::server_work::MARKER.into());
+    }
+    let job_id = id();
+    let active_key = if project.remote_root.is_empty() {
+        format!("{client_id}:temporary:{job_id}")
+    } else {
+        format!("{client_id}:{}", project.remote_root)
+    };
     let mut s = state.lock().await;
+    if s.draining {
+        drop(s);
+        log.send(
+            &mut socket,
+            &Reply::Error {
+                error: Fault::new("busy", "server is shutting down"),
+            },
+        )
+        .await?;
+        return Ok(());
+    }
     if let Some(a) = s.active.get(&active_key) {
         log.send(
             &mut socket,
@@ -550,6 +648,16 @@ async fn handle_cli(
         .await?;
         return Ok(());
     }
+    if project.remote_root.is_empty()
+        && (req.args[crate::server_work::MANAGED_WORKSPACE] != true
+            || !supports_managed_workspace(&peer))
+    {
+        drop(s);
+        log.send(&mut socket, &Reply::Error {
+            error: Fault::new("invalid_config", "automatic sync requires updated CLI/MCP and worker builds; specify remote_root for legacy peers"),
+        }).await?;
+        return Ok(());
+    }
     if !std::path::Path::new(&project.remote_root).is_absolute()
         && !project.remote_root.starts_with("~/")
         && !supports_workspace_paths(&peer)
@@ -567,7 +675,6 @@ async fn handle_cli(
         .await?;
         return Ok(());
     }
-    let job_id = id();
     let directory = data.join("sync-jobs").join(&job_id);
     std::fs::create_dir_all(&directory)?;
     let (reply, receiver) = broadcast::channel(512);
@@ -576,6 +683,8 @@ async fn handle_cli(
         key: active_key.clone(),
         job_id: job_id.clone(),
         directory: directory.clone(),
+        journal: data.join("active").join(format!("{job_id}.json")),
+        source: source_guard.map(Arc::new),
         reply,
     };
     let detached = req.args["detach"] == true;
@@ -589,11 +698,7 @@ async fn handle_cli(
     initial["directory"] = json!(directory);
     initial["client_id"] = json!(client_id);
     wire::persist(&directory.join("result.json"), &initial).await?;
-    wire::persist(
-        &data.join("active").join(format!("{}.json", active.job_id)),
-        &initial,
-    )
-    .await?;
+    wire::persist(&active.journal, &initial).await?;
     s.active.insert(active_key, active.clone());
     drop(s);
     let background = active.clone();
@@ -733,7 +838,7 @@ async fn execute(
     {
         crate::logging::event("server", "persist_failed", json!({"job_id":task.job_id}));
     }
-    let _ = std::fs::remove_file(data.join("active").join(format!("{}.json", active.job_id)));
+    let _ = std::fs::remove_file(&active.journal);
     let _ = active.reply.send(Reply::Done {
         result,
         directory: active.directory,
@@ -749,6 +854,16 @@ impl Drop for SyncStreams {
         let _ = self.recv.stop(2u32.into());
     }
 }
+fn supports_managed_workspace(peer: &Peer) -> bool {
+    peer.status["capabilities"]
+        .as_array()
+        .is_some_and(|features| {
+            features
+                .iter()
+                .any(|feature| feature == crate::server_work::MANAGED_WORKSPACE)
+        })
+}
+
 fn supports_workspace_paths(peer: &Peer) -> bool {
     peer.status["capabilities"]
         .as_array()
@@ -767,8 +882,13 @@ async fn execute_inner(
         let exclusions = task.project.exclude.clone();
         let before = std::time::Instant::now();
         let strict = task.request.args["strict"] == true;
+        let guard = active.source.clone();
         task.manifest = Some(
-            crate::wire::blocking(move || sync::scan_with(&root, &exclusions, strict)).await??,
+            crate::wire::blocking(move || {
+                let _guard = guard;
+                sync::scan_with(&root, &exclusions, strict)
+            })
+            .await??,
         );
         result["phases_ms"]["scan"] = json!(before.elapsed().as_millis());
     }
@@ -864,6 +984,10 @@ async fn execute_inner(
                 if let Some(m) = value.as_object() {
                     for (k, v) in m {
                         result[k] = v.clone();
+                    }
+                    wire::persist(&active.directory.join("result.json"), result).await?;
+                    if result["managed_workspace"] == true {
+                        wire::persist(&active.journal, result).await?;
                     }
                 }
             }
@@ -1009,6 +1133,9 @@ async fn confirm_files(task: &Task, send: &mut crate::transport::SendStream) -> 
 }
 
 fn select_client(state: &State, target: Option<&str>) -> Outcome<String> {
+    if state.draining {
+        return Err(Fault::new("busy", "server is shutting down"));
+    }
     if let Some(target) = target {
         return state
             .peers

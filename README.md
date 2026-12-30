@@ -221,7 +221,7 @@ macrun download /tmp/report.txt          # creates a managed scratch folder in t
 macrun upload ./input.zip /tmp/input.zip
 ```
 
-On the server host, `macrun serve` uses a work directory (default `<data>/work`, override with `--work-directory`). `macrun download` accepts only destinations inside it: relative paths resolve there, absolute destinations outside are rejected, and omitting `LOCAL` creates a managed scratch folder. Use `macrun scratch --name LABEL` for temporary review/evidence folders and `macrun scratch --remove PATH` when finished; abandoned scratch folders are cleaned automatically after 24 hours without modification. Unmanaged files in the work directory and other server locations are never removed. See [the operations guide](docs/operations.md#server-work-directory).
+One-shot sync without `remote_root` and commands without `cwd` or `workspace_root` use managed Worker workspaces. Read `workspace_root` from sync or `managed_workspace.path` from exec. Use `macrun scratch --worker --keep` to share a temporary folder across steps, or a configured `remote_root` for persistent projects. On the server host, `macrun scratch --run 'COMMAND'` runs in managed scratch and removes its new folder on success. Downloads are confined to the server work directory (default `<data>/work`). Omit `LOCAL` for a fresh scratch path, and add `--keep` to retain it until collection. Unheld scratch expires after 24 idle hours. See [the operations guide](docs/operations.md#server-work-directory).
 
 An agent can read a Mac PNG/JPEG using `file_image`. The image must already exist; this tool does not take a screenshot.
 
