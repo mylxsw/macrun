@@ -87,7 +87,7 @@ enum Cmd {
         args: String,
     },
     Exec {
-        /// A path in the worker's work directory. Defaults to --workspace-root or the work directory.
+        /// A worker directory. Defaults to --workspace-root or a new managed workspace.
         #[arg(long)]
         cwd: Option<String>,
         #[arg(long)]
@@ -96,6 +96,9 @@ enum Cmd {
         generation: Option<String>,
         #[arg(long)]
         snapshot: bool,
+        /// Keep the automatic workspace until explicitly removed.
+        #[arg(long)]
+        keep_workspace: bool,
         /// Measure these relative files/directories after execution (repeatable).
         #[arg(long = "output")]
         outputs: Vec<String>,
@@ -117,6 +120,12 @@ enum Cmd {
     },
     /// Synchronize once; --watch observes filesystem changes. Does not run commands.
     Sync {
+        /// Override the destination configured in macrun.toml.
+        #[arg(long, conflicts_with = "keep_workspace")]
+        workspace_root: Option<String>,
+        /// Keep an automatically allocated workspace until explicitly removed.
+        #[arg(long, conflicts_with = "watch")]
+        keep_workspace: bool,
         /// Bypass metadata hash caches on both ends.
         #[arg(long)]
         strict: bool,
@@ -125,7 +134,7 @@ enum Cmd {
         #[arg(long, default_value_t = 1000)]
         interval_ms: u64,
     },
-    /// Create, list, or remove temporary folders in the server work directory.
+    /// Create, list, or remove managed temporary folders.
     Scratch {
         /// Label prefix for the temporary folder.
         #[arg(long, conflicts_with_all = ["remove", "list"])]
@@ -136,8 +145,23 @@ enum Cmd {
         /// List managed scratch folders.
         #[arg(long)]
         list: bool,
+        /// Operate on the selected worker's workspaces.
+        #[arg(long, conflicts_with = "run")]
+        worker: bool,
+        /// Keep a new workspace until explicitly removed.
+        #[arg(long, conflicts_with_all = ["remove", "list", "in_workspace"])]
+        keep: bool,
+        /// Run a local shell command inside a pinned server workspace.
+        #[arg(long, conflicts_with_all = ["remove", "list"])]
+        run: Option<String>,
+        /// Run in an existing server scratch folder and leave it for collection.
+        #[arg(long = "in", requires = "run", conflicts_with = "name")]
+        in_workspace: Option<PathBuf>,
     },
     Download {
+        /// Keep a new download workspace until explicitly removed.
+        #[arg(long, conflicts_with = "local")]
+        keep: bool,
         /// Keep a verified partial file and resume against the same remote version.
         #[arg(long)]
         resume: bool,
@@ -146,11 +170,15 @@ enum Cmd {
         local: Option<PathBuf>,
     },
     Upload {
+        /// Keep a new worker upload workspace until explicitly removed.
+        #[arg(long, conflicts_with = "remote")]
+        keep: bool,
         /// Reuse this UUID to resume an interrupted binary upload.
         #[arg(long)]
         transfer_id: Option<String>,
         local: PathBuf,
-        remote: String,
+        /// Worker destination; omit to use a newly allocated workspace.
+        remote: Option<String>,
     },
 }
 #[tokio::main]
@@ -233,6 +261,19 @@ async fn download_to_local(
     tokio::fs::rename(&temp, local).await?;
     Ok(())
 }
+async fn server_scratch(
+    socket: &std::path::Path,
+    root: &std::path::Path,
+) -> anyhow::Result<(PathBuf, macrun::server_work::Scratch)> {
+    let info = frontend::request_for(socket, root, "work.info", json!({}), None).await?;
+    let work = info["work_directory"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("server work directory is unavailable"))?;
+    let work = macrun::workspace::resolve(std::path::Path::new(work))?;
+    let scratch = macrun::server_work::Scratch::server(&work);
+    Ok((work, scratch))
+}
+
 async fn entry() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let root = std::fs::canonicalize(&cli.workspace)?;
@@ -329,21 +370,27 @@ async fn entry() -> anyhow::Result<()> {
             workspace_root,
             generation,
             snapshot,
+            keep_workspace,
             outputs,
             wait_ms,
             request_id,
             timeout,
             command,
-        } => (
-            "exec.start".into(),
-            json!({"cwd":cwd,"workspace_root":workspace_root,"generation":generation,"snapshot":snapshot,"outputs":outputs,"wait_ms":wait_ms,"command":command,"timeout_seconds":timeout,"request_id":request_id.unwrap_or_else(id)}),
-        ),
+        } => {
+            let mut args = json!({"cwd":cwd,"workspace_root":workspace_root,"generation":generation,"snapshot":snapshot,"outputs":outputs,"wait_ms":wait_ms,"command":command,"timeout_seconds":timeout,"request_id":request_id.unwrap_or_else(id)});
+            if keep_workspace {
+                args["keep_workspace"] = json!(true);
+            }
+            ("exec.start".into(), args)
+        }
         Cmd::Task { task_id, offset } => (
             "task.get".into(),
             json!({"task_id":task_id,"offset":offset}),
         ),
         Cmd::Cancel { task_id } => ("task.cancel".into(), json!({"task_id":task_id})),
         Cmd::Sync {
+            workspace_root,
+            keep_workspace,
             watch,
             interval_ms,
             strict,
@@ -352,6 +399,11 @@ async fn entry() -> anyhow::Result<()> {
                 anyhow::bail!("interval must be positive");
             }
             let mut watcher = if watch {
+                anyhow::ensure!(
+                    workspace_root.is_some()
+                        || !macrun::config::Project::load(&root)?.remote_root.is_empty(),
+                    "sync --watch requires remote_root in macrun.toml or --workspace-root"
+                );
                 match macrun::watch::source(&root) {
                     Ok(w) => Some(w),
                     Err(e) => {
@@ -372,11 +424,15 @@ async fn entry() -> anyhow::Result<()> {
                     verified = std::time::Instant::now();
                 }
                 let operation = async {
+                    let mut args = json!({"detach":true,"strict":verify,"watch":watch,"keep_workspace":keep_workspace});
+                    if let Some(path) = &workspace_root {
+                        args["workspace_root"] = json!(path);
+                    }
                     let accepted = frontend::request_for(
                         &cli.socket,
                         &root,
                         "sync",
-                        json!({"detach":true,"strict":verify}),
+                        args,
                         cli.client.as_deref(),
                     )
                     .await?;
@@ -415,64 +471,99 @@ async fn entry() -> anyhow::Result<()> {
                 tokio::select! {_=tokio::time::sleep(Duration::from_millis(interval_ms))=>{},_=tokio::signal::ctrl_c()=>return Ok(())}
             }
         }
-        Cmd::Scratch { name, remove, list } => {
+        Cmd::Scratch {
+            name,
+            remove,
+            list,
+            worker,
+            keep,
+            run,
+            in_workspace,
+        } => {
+            let prefix = if worker {
+                "workspace.scratch"
+            } else {
+                "work.scratch"
+            };
+            let request = |action, args| {
+                let kind = format!("{prefix}.{action}");
+                let socket = &cli.socket;
+                let root = &root;
+                let client = cli.client.as_deref();
+                async move { frontend::request_for(socket, root, &kind, args, client).await }
+            };
             if list {
-                let result = frontend::request_for(
-                    &cli.socket,
-                    &root,
-                    "work.scratch.list",
-                    json!({}),
-                    cli.client.as_deref(),
-                )
-                .await?;
-                println!("{}", serde_json::to_string_pretty(&result)?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&request("list", json!({})).await?)?
+                );
                 return Ok(());
             }
             if let Some(path) = remove {
-                let result = frontend::request_for(
-                    &cli.socket,
-                    &root,
-                    "work.scratch.remove",
-                    json!({"path":path.to_string_lossy()}),
-                    cli.client.as_deref(),
-                )
-                .await?;
-                println!("{}", result["path"].as_str().unwrap_or_default());
+                let result = request("remove", json!({"path":path})).await?;
+                println!("{}", macrun::files::string(&result, "path")?);
                 return Ok(());
             }
-            let result = frontend::request_for(
-                &cli.socket,
-                &root,
-                "work.scratch.create",
-                json!({"name": name}),
-                cli.client.as_deref(),
-            )
-            .await?;
-            println!("{}", result["path"].as_str().unwrap_or_default());
+            if run.is_some() {
+                frontend::require_workspace_capability(&cli.socket, &root, None, false).await?;
+            }
+            let existing = in_workspace.is_some();
+            let path = match in_workspace {
+                Some(path) => macrun::workspace::resolve(&path)?,
+                None => {
+                    let result = request("create", json!({"name":name,"keep":keep})).await?;
+                    PathBuf::from(macrun::files::string(&result, "path")?)
+                }
+            };
+            if let Some(command) = run {
+                let (_, scratch) = server_scratch(&cli.socket, &root).await?;
+                anyhow::ensure!(
+                    path.parent() == Some(scratch.root().as_path()),
+                    "--in requires a server scratch folder"
+                );
+                let guard = scratch
+                    .pin(&path)?
+                    .ok_or_else(|| anyhow::anyhow!("expected managed scratch folder"))?;
+                let mut shell = std::process::Command::new("/bin/sh");
+                let environment = macrun::server_work::isolated_shell_environment(&path)?;
+                shell
+                    .arg("-c")
+                    .arg(command)
+                    .current_dir(&path)
+                    .envs(environment);
+                guard.inherit(&mut shell);
+                let status = tokio::process::Command::from(shell).status().await;
+                drop(guard);
+                match status {
+                    Ok(status) if status.success() && !existing && !keep => {
+                        request("remove", json!({"path":path})).await?;
+                    }
+                    Ok(status) if status.success() => {
+                        eprintln!("Scratch workspace: {}", path.display())
+                    }
+                    status => anyhow::bail!(
+                        "scratch command ended with {status:?}; workspace retained at {}",
+                        path.display()
+                    ),
+                }
+            } else {
+                println!("{}", path.display());
+            }
             return Ok(());
         }
         Cmd::Download {
             remote,
             local,
             resume,
+            keep,
         } => {
             if resume && local.is_none() {
                 anyhow::bail!(
                     "download --resume requires an explicit local path inside the server work directory"
                 );
             }
-            let info = frontend::request_for(
-                &cli.socket,
-                &root,
-                "work.info",
-                json!({}),
-                cli.client.as_deref(),
-            )
-            .await?;
-            let work = info["work_directory"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("server work directory is unavailable"))?;
-            let work = macrun::workspace::resolve(std::path::Path::new(work))?;
+            let (work, scratch) = server_scratch(&cli.socket, &root).await?;
+            let automatic = local.is_none();
             let local = match local {
                 Some(path) => macrun::server_work::resolve_destination(&work, &path)?,
                 None => {
@@ -481,7 +572,7 @@ async fn entry() -> anyhow::Result<()> {
                         &cli.socket,
                         &root,
                         "work.scratch.create",
-                        json!({"name": name}),
+                        json!({"name": name, "keep":keep}),
                         cli.client.as_deref(),
                     )
                     .await?;
@@ -493,7 +584,8 @@ async fn entry() -> anyhow::Result<()> {
                     scratch.join(name)
                 }
             };
-            download_to_local(
+            let guard = scratch.pin(&local)?;
+            let result = download_to_local(
                 &cli.socket,
                 &root,
                 cli.client.as_deref(),
@@ -501,7 +593,22 @@ async fn entry() -> anyhow::Result<()> {
                 &local,
                 resume,
             )
-            .await?;
+            .await;
+            drop(guard);
+            if let Err(error) = result {
+                if automatic && let Some(dir) = local.parent() {
+                    // No result path was handed out. Keep explicit destinations for resume.
+                    let _ = frontend::request_for(
+                        &cli.socket,
+                        &root,
+                        "work.scratch.remove",
+                        json!({"path":dir}),
+                        None,
+                    )
+                    .await;
+                }
+                return Err(error);
+            }
             println!("{}", local.display());
             return Ok(());
         }
@@ -509,7 +616,38 @@ async fn entry() -> anyhow::Result<()> {
             local,
             remote,
             transfer_id,
+            keep,
         } => {
+            anyhow::ensure!(
+                remote.is_some() || transfer_id.is_none(),
+                "--transfer-id requires the original remote path"
+            );
+            let _source_guard = match server_scratch(&cli.socket, &root).await {
+                Ok((_, scratch)) => scratch.pin(&local)?,
+                Err(_) => None,
+            };
+            let remote = match remote {
+                Some(path) => path,
+                None => {
+                    anyhow::ensure!(
+                        tokio::fs::metadata(&local).await?.is_file(),
+                        "upload source must be a file"
+                    );
+                    let name = macrun::server_work::download_name(&local.to_string_lossy());
+                    let created = frontend::request_for(
+                        &cli.socket,
+                        &root,
+                        "workspace.scratch.create",
+                        json!({"name":name,"keep":keep}),
+                        cli.client.as_deref(),
+                    )
+                    .await?;
+                    PathBuf::from(macrun::files::string(&created, "path")?)
+                        .join(name)
+                        .to_string_lossy()
+                        .into_owned()
+                }
+            };
             if macrun::transfer::capable(&cli.socket, &root, cli.client.as_deref()).await? {
                 let transfer_id = transfer_id.unwrap_or_else(id);
                 let upload = macrun::transfer::upload(
@@ -522,7 +660,9 @@ async fn entry() -> anyhow::Result<()> {
                 )
                 .await;
                 if let Err(error) = upload {
-                    anyhow::bail!("{error}; resume with --transfer-id {transfer_id}");
+                    anyhow::bail!(
+                        "{error}; resume with --transfer-id {transfer_id} and remote path {remote:?}"
+                    );
                 }
                 println!("{remote}");
                 return Ok(());

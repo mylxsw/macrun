@@ -36,17 +36,75 @@ pub async fn request_for(
     {
         args["client_id"] = json!(client);
     }
-    let request_id = args.get("request_id").cloned();
-    let mut stream = tokio::net::UnixStream::connect(socket).await?;
-    wire::send(
-        &mut stream,
-        &Request {
+    if kind == "sync" {
+        args[crate::server_work::MANAGED_WORKSPACE] = json!(true);
+    }
+    let expects_worker = kind == "sync"
+        && (args.get("workspace_root").is_some() || args["keep_workspace"] == true)
+        || kind == "exec.start" && args["keep_workspace"] == true;
+    if expects_worker || kind == "work.scratch.create" && args["keep"] == true {
+        require_workspace_capability(
+            socket,
+            workspace,
+            args.get("client_id").cloned(),
+            expects_worker,
+        )
+        .await?;
+    }
+    exchange(
+        socket,
+        Request {
             kind: kind.into(),
             workspace: workspace.into(),
             args,
         },
     )
+    .await
+}
+
+pub async fn require_workspace_capability(
+    socket: &Path,
+    workspace: &Path,
+    client: Option<Value>,
+    worker: bool,
+) -> Result<()> {
+    let mut args = json!({});
+    if let Some(client) = client {
+        args["client_id"] = client;
+    }
+    let status = exchange(
+        socket,
+        Request {
+            kind: "status".into(),
+            workspace: workspace.into(),
+            args,
+        },
+    )
     .await?;
+    let supports = |capabilities: &Value| {
+        capabilities.as_array().is_some_and(|values| {
+            values
+                .iter()
+                .any(|value| value == crate::server_work::MANAGED_WORKSPACE)
+        })
+    };
+    anyhow::ensure!(
+        supports(&status["server_capabilities"]),
+        "update the Macrun server to use managed workspace options"
+    );
+    if worker && status["worker"].is_object() {
+        anyhow::ensure!(
+            supports(&status["worker"]["capabilities"]),
+            "update the selected Macrun worker to use managed workspace options"
+        );
+    }
+    Ok(())
+}
+
+async fn exchange(socket: &Path, request: Request) -> Result<Value> {
+    let request_id = request.args.get("request_id").cloned();
+    let mut stream = tokio::net::UnixStream::connect(socket).await?;
+    wire::send(&mut stream, &request).await?;
     loop {
         let reply = wire::recv::<_, Reply>(&mut stream).await.map_err(|e| {
             anyhow::anyhow!("{e}; request_id={request_id:?}; outcome may be unknown")
@@ -78,7 +136,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "exec_start",
             "Start a worker-owned shell command. Optional wait_ms (up to 1000) returns a completed result when ready. Save task_id; poll task_get. Reuse the same UUID request_id after uncertain delivery, never a new ID. No implicit synchronization.",
-            json!({"command":string,"cwd":{"type":"string","description":"Worker directory. Relative paths start at the worker’s work directory. If omitted, use workspace_root or the work directory. For project commands, use the workspace_root returned by sync."},"env":{"type":"object","additionalProperties":{"type":"string"}},"timeout_seconds":{"type":"integer","minimum":1},"request_id":string,"wait_ms":{"type":"integer","minimum":0,"maximum":1000},"workspace_root":string,"generation":string,"snapshot":{"type":"boolean"},"outputs":{"type":"array","items":{"type":"string"},"maxItems":32}}),
+            json!({"command":string,"cwd":{"type":"string","description":"Worker directory. Relative paths start at the worker’s work directory. If omitted, use workspace_root or allocate a managed workspace. For project commands, use the workspace_root returned by sync."},"env":{"type":"object","additionalProperties":{"type":"string"}},"timeout_seconds":{"type":"integer","minimum":1},"request_id":string,"wait_ms":{"type":"integer","minimum":0,"maximum":1000},"workspace_root":string,"generation":string,"snapshot":{"type":"boolean"},"keep_workspace":{"type":"boolean","description":"Keep a new automatic workspace until explicitly removed. Declared outputs also retain it."},"outputs":{"type":"array","items":{"type":"string"},"maxItems":32}}),
             &["command", "request_id"],
         ),
         tool(
@@ -149,9 +207,15 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "sync_start",
-            "Start a synchronization from the server workspace/macrun.toml. A relative remote_root starts at the worker’s work directory. Poll sync_get until succeeded and use its workspace_root for commands. Continuous synchronization uses the sync --watch CLI.",
-            json!({"workspace":string,"strict":{"type":"boolean"}}),
+            "Synchronize from a server-side source directory. With no configured remote_root or workspace_root override, allocate a managed worker workspace. Poll sync_get until succeeded and use its workspace_root for commands.",
+            json!({"workspace":string,"workspace_root":string,"keep_workspace":{"type":"boolean"},"strict":{"type":"boolean"}}),
             &[],
+        ),
+        tool(
+            "workspace_scratch",
+            "Create, list, or remove temporary workspaces on the selected worker or server host. Keep a workspace until its outputs have been collected by passing keep on creation.",
+            json!({"host":{"type":"string","enum":["worker","server"]},"action":{"type":"string","enum":["create","list","remove"]},"path":string,"name":string,"keep":{"type":"boolean"}}),
+            &["host", "action"],
         ),
         tool(
             "sync_get",
@@ -343,9 +407,24 @@ async fn rpc_response(
                 if !valid {
                     Err((-32602, "missing required arguments".into()))
                 } else {
+                    if name == "workspace_scratch"
+                        && (!matches!(args["host"].as_str(), Some("worker" | "server"))
+                            || !matches!(
+                                args["action"].as_str(),
+                                Some("create" | "list" | "remove")
+                            ))
+                    {
+                        return json!({"jsonrpc":"2.0","id":ident,"error":{"code":-32602,"message":"invalid workspace scratch host or action"}});
+                    }
                     let mut kind = match name {
                         "device_status" => "status".into(),
                         "sync_start" => "sync".into(),
+                        "workspace_scratch" if args["host"] == "server" => {
+                            format!("work.scratch.{}", args["action"].as_str().unwrap())
+                        }
+                        "workspace_scratch" => {
+                            format!("workspace.scratch.{}", args["action"].as_str().unwrap())
+                        }
                         "task_get" if args["wait_ms"].as_u64().unwrap_or(0) > 0 => {
                             "task.wait".into()
                         }

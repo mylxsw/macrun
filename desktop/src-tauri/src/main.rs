@@ -1133,11 +1133,16 @@ async fn exit_app(
         {
             return Err(tr("仍有任务运行或状态未知，请确认退出。").into());
         }
-        rt.desired_running.store(false, Ordering::SeqCst);
-        if let Err(e) = local::request(&rt.socket, "shutdown", json!({})).await {
-            // Closing the owned stdin pipe also requests a graceful worker shutdown.
-            if let Some(c) = rt.child.lock().unwrap().as_mut() {
-                c.stdin.take();
+        let was_desired = rt.desired_running.swap(false, Ordering::SeqCst);
+        if let Err(e) = local::request(&rt.socket, "shutdown", json!({"only_if_idle":!force})).await {
+            if force {
+                // Closing the owned stdin pipe also requests a graceful worker shutdown.
+                if let Some(c) = rt.child.lock().unwrap().as_mut() {
+                    c.stdin.take();
+                }
+            } else {
+                rt.desired_running.store(was_desired, Ordering::SeqCst);
+                return Err(e.to_string());
             }
             return Err(tr_format(
                 "已请求执行器停止，请稍后再退出：{0}",

@@ -148,19 +148,25 @@ Only real UUID-named directories under the worker's `tasks/` with matching termi
 
 The agent-host side also keeps its temporary files in a configured work directory. `macrun serve` defaults to `<data>/work` (for example `$HOME/.local/share/macrun-server/work`); pass `--work-directory /absolute/path` to use a different folder. The directory is created at startup, and `macrun status` / `device_status` reports it as the top-level `work_directory`.
 
-Use managed scratch folders for downloads, evidence extraction, reviews and other temporary task artifacts on the server host instead of creating `mktemp -d` directories in `$HOME` or `/tmp`:
+Run temporary shell steps on the server host in managed scratch. The same CLI works when called through SSH.
 
 ```bash
-SCRATCH=$(macrun scratch --name review)
-macrun download /Users/YOU/macrun-work/project/report.txt "$SCRATCH/report.txt"
-# ... use the files ...
-macrun scratch --remove "$SCRATCH"
-macrun scratch --list
+macrun scratch --run 'unzip /absolute/input/source.zip && make test'
+REVIEW=$(macrun scratch --keep --name review)
+macrun download /Users/YOU/macrun-work/project/report.txt "$REVIEW/report.txt"
+macrun scratch --in "$REVIEW" --run 'cat report.txt'
+macrun scratch --remove "$REVIEW"
 ```
 
-Omit `LOCAL` in `macrun download REMOTE` to create a managed scratch folder automatically and save the remote basename there; the CLI prints the resulting server-host path. Relative `LOCAL` paths resolve under the server work directory, and absolute destinations must already be inside it; other destinations are rejected with `path_denied` before anything is written. `--resume` therefore requires an explicit local destination inside the work directory. `macrun upload` reads local source paths as given, so source project files outside the work directory remain usable.
+`scratch --run` sets the shell's working directory and `MACRUN_WORKSPACE` to the scratch path. It gives the process a private `HOME`, `TMPDIR`, `TMP`, `TEMP` and XDG defaults below that directory. For example:
 
-Scratch folders live under `<work_directory>/.macrun/scratch/` with mode `0700` and a `.macrun-scratch.json` ownership marker naming the folder and creation time. The server sweeps them at startup and hourly. A folder is removed only when it is a real direct child directory, its marker matches its directory name, its creation time is not in the future, and every entry inside it has been unmodified for 24 hours. Malformed markers and symlinked `.macrun` storage are left intact and reported as errors; nested symlinks are unlinked without touching their targets. Explicit `macrun scratch --remove` checks the same ownership marker and directory scope. Unmanaged files and directories in the work directory, source checkouts, home-directory folders created outside Macrun, and synchronized project roots are never scanned or deleted. Existing stray server-host directories created by older agent shell workflows must be inspected and removed separately.
+```sh
+ssh build-server 'macrun scratch --run "tar -xf /srv/inputs/source.tar && make test"'
+``` A new folder is removed when its command succeeds. `--keep` leaves it available to collect later. On failure the command prints the retained path. `--in` uses an existing scratch folder and leaves it available.
+
+Omit `LOCAL` in `macrun download REMOTE` to create scratch and print the downloaded file's absolute path. Add `--keep` to hold it until collection. Relative destinations resolve under the server work directory, and absolute paths must be inside it. `--resume` requires an explicit destination. Upload sources may be anywhere the CLI has access. Omit `REMOTE` in `macrun upload LOCAL` to allocate a Worker workspace and print the absolute uploaded path; add `--keep` to retain it until removal.
+
+Scratch lives under `<work_directory>/.macrun/scratch/`. Startup and hourly sweeps remove owned folders after 24 idle hours. Uploads, downloads, sync sources and `scratch --run` protect their scratch folders while they use them. Cleanup checks matching ownership records and unlinks nested symlinks without following them. Use a held workspace for several commands and remove it after collection.
 
 ## Macrun work directory
 
@@ -169,16 +175,18 @@ its path under **Macrun work folder**. A standalone worker can be started with
 `--work-directory /full/path/to/folder` to use a different fixed folder.
 
 Set each project's `remote_root` in `macrun.toml` to a relative subfolder such
-as `gul-715/tf`. Use the `workspace_root` returned by a successful sync when
-executing project commands. Commands without `cwd` or `workspace_root` start in
-the work directory. Relative paths start there, and absolute paths are accepted
-inside that directory. The worker's work directory is reported as
-`worker.work_directory` by `macrun status` and `device_status`.
+as `project/mirror`. One-shot sync without `remote_root` allocates a worker workspace. `sync --workspace-root PATH` overrides the configured destination. `sync --watch` requires a fixed destination. Wait for sync to succeed and pass its `workspace_root` and `generation` to the build.
 
-The worker rejects out-of-directory sync, file operations, and command start
-requests with `path_denied`. On macOS, commands can write to the work directory
-and the account's macOS-managed temporary folder. `TMPDIR` defaults to the
-command's working directory. Point writable caches and build outputs into the
+A command without `cwd` or `workspace_root` starts in a new managed worker workspace. The accepted response and task record report it as `managed_workspace.path`. Commands with `workspace_root` start there by default. Explicit relative paths (including `--cwd .` for the shared work root) resolve under `worker.work_directory`. Within the shell, `MACRUN_WORKSPACE` points to the actual execution directory, including on a snapshot. Use relative paths for build outputs and extractions. Managed commands and private snapshots use an isolated child `HOME` and temporary directory within the workspace. Explicit Worker `env.XDG_CACHE_HOME` or tool-specific cache flags can select a shared cache under the allowed work root. Use explicit persistent project directories for tools that rely on the original home environment. A missing working directory fails the command. Route SSH-launched Worker builds through `macrun exec` to use the same workspaces.
+
+When uploads, sync and builds need a path in advance, run `macrun scratch --worker --keep`. Pass its path to upload, `sync --workspace-root`, and `exec --workspace-root`. Collect artifacts and then run `macrun scratch --worker --remove PATH`. For automatic command workspaces, `--output` or `--keep-workspace` holds them until removal. A one-shot sync can request `--keep-workspace` as well. The MCP equivalents are `workspace_scratch`, `sync_start`, and `exec_start`.
+
+Worker cleanup runs at startup and hourly. Unheld workspaces expire after 24 idle hours. Active commands, syncs, transfers and unresolved process recovery protect their workspaces. Failed or cancelled jobs can leave partial outputs for inspection. Managed mirrors store their sync state alongside their files, so the state expires with the workspace. Explicit persistent projects and shared caches have their own lifecycle.
+
+Use matched CLI, Server and Worker builds. Check `worker.capabilities` for `managed_workspace_v1` in `macrun status` or `device_status`.
+
+On macOS, commands can write to the work directory
+and the account's macOS-managed temporary folder when required by system frameworks. Commands in persistent directories default `TMPDIR` to their working directory. Managed folders use short path components to leave space for tool-generated temporary names. Point writable caches and build outputs into the
 work directory. Private snapshots run under `.macrun/snapshots/` within it and
 follow task retention.
 
@@ -232,6 +240,8 @@ PID and start time before targeting it; do not use `killall swiftpm-testing-help
 3. Retain old binaries and configuration separately. Preserve identity and task state; do not commit credentials/logs to Git.
 4. Install replacements and restart only the affected services. Verify both transport and the requested business operation independently.
 5. If rollback is required, restore a compatible pair of binaries/configurations and re-verify. There is no automatic rollback or guarantee that old versions can read future state formats.
+
+Before upgrading, pause new Worker jobs and let clients collect their outputs. Existing downloads and read-only file operations remain available while paused. Check `active_transfers` in `macrun status` and the Desktop active count before replacing either binary. Idle-only Desktop shutdown includes artifact downloads. On a forced Worker shutdown, existing binary downloads have up to 15 seconds to finish before cancellation. The Server drains active syncs and transfers for up to 30 seconds on SIGTERM or Ctrl-C. An artifact download refreshes its task's one-hour collection window so an interrupted client can retry across a restart.
 
 0.1 → 0.2 changes the wire protocol and removes build/test/run/shot/ui-specific commands. Update both ends, migrate project config to sync-only fields, use generic worker backend `--config`, and use fresh state directories for that migration. Existing app processes are not automatically adopted or stopped.
 

@@ -22,8 +22,13 @@ impl Default for Project {
 }
 impl Project {
     pub fn load(root: &Path) -> Outcome<Self> {
-        let s = std::fs::read_to_string(root.join("macrun.toml"))
-            .map_err(|e| Fault::new("invalid_config", e))?;
+        let s = match std::fs::read_to_string(root.join("macrun.toml")) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => return Err(Fault::new("invalid_config", error)),
+        };
         let p: Self = toml::from_str(&s).map_err(|e| {
             Fault::new(
                 "invalid_config",
@@ -32,10 +37,10 @@ impl Project {
                 ),
             )
         })?;
-        if p.remote_root.is_empty() || p.sync_timeout_seconds == 0 {
+        if p.sync_timeout_seconds == 0 {
             return Err(Fault::new(
                 "invalid_config",
-                "remote_root and positive sync_timeout_seconds required",
+                "positive sync_timeout_seconds required",
             ));
         }
         Ok(p)

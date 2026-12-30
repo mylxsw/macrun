@@ -13,33 +13,21 @@ macrun status
 macrun --workspace /path/to/source sync
 ```
 
-The server host has a work directory shown as `work_directory` in `macrun status` (default `<data>/work`, configurable with `macrun serve --work-directory /absolute/path`). Use managed scratch folders under it for temporary server-side artifacts instead of creating `mktemp -d` folders in `$HOME` or `/tmp`:
+The server host work directory is `work_directory` in `macrun status`; the worker's separate directory is `worker.work_directory`. For a temporary build that spans multiple steps:
 
 ```bash
-macrun scratch --name review        # prints an absolute folder under <work_directory>/.macrun/scratch/
-macrun scratch --list
-macrun scratch --remove /path/to/scratch/folder
+WORK=$(macrun scratch --worker --keep --name build)
+macrun --workspace /absolute/source sync --workspace-root "$WORK"
+macrun exec --workspace-root "$WORK" 'mkdir -p out && make'
+# Poll macrun task TASK_ID and verify the build before downloading.
+REPORT=$(macrun download --keep "$WORK/out/report.txt")
+macrun scratch --in "$(dirname "$REPORT")" --run 'cat report.txt'
+macrun scratch --worker --remove "$WORK"
+macrun scratch --remove "$(dirname "$REPORT")"
 ```
 
-Scratch folders are removed automatically 24 hours after their last modification if not removed explicitly.
+One-shot sync without `remote_root` creates a workspace and returns its `workspace_root`. `sync --watch` needs a fixed destination. A standalone `exec` returns `managed_workspace.path`; add `--output` or `--keep-workspace` so it waits for collection. A one-off `macrun scratch --run 'COMMAND'` runs in fresh server scratch and releases it on success. Failures print the retained path. Run `scratch --list` and `scratch --worker --list` to inspect either host. Unheld folders expire after 24 idle hours.
 
-For a server with multiple clients, choose a stable ID from `macrun status` (`workers[].client_id`) and pass `--client CLIENT_UUID` or set `MACRUN_CLIENT`. Use it consistently for execution, task polling, synchronization and files. Set `--client CLIENT_UUID` before `mcp` to give that MCP entry a default; tools may override it with their `client_id` argument. Without a selection, multiple online clients produce `client_required` rather than choosing a machine arbitrarily.
-
-The source directory contains `macrun.toml`:
-
-```toml
-remote_root = "project"
-exclude = ["node_modules", "dist", ".env", ".env.*"]
-sync_timeout_seconds = 120
-```
-
-`macrun sync` waits for completion; MCP `sync_start` instead returns a `job_id`. Continuous sync is a separate process:
-
-```bash
-macrun --workspace /path/to/source sync --watch --interval-ms 1000
-```
-
-Stop it with Ctrl-C when appropriate. Do not launch duplicate watchers for the same mirror.
 
 ## Commands, files and backend discovery
 

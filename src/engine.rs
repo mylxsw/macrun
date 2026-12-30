@@ -4,14 +4,19 @@ use crate::{
     config::{WorkerConfig, expand},
     files::string,
     model::{Event, Fault, id, now},
-    process, wire,
+    process,
+    server_work::{Scratch, ScratchUse},
+    wire,
 };
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -23,11 +28,16 @@ type Slot = Arc<Mutex<Option<Client>>>;
 pub struct Engine {
     data: PathBuf,
     work_directory: Option<PathBuf>,
+    scratch: Option<Scratch>,
     history: crate::history::TaskHistory,
     metrics_store: Option<crate::metrics::Store>,
     config: WorkerConfig,
     submissions: Arc<Mutex<()>>,
     tasks: Mutex<BTreeMap<String, CancellationToken>>,
+    stopping: AtomicBool,
+    file_downloads: AtomicUsize,
+    artifact_downloads: AtomicUsize,
+    download_stop: CancellationToken,
     backends: BTreeMap<String, Slot>,
     policy: Mutex<Policy>,
     safety: Mutex<crate::safety::Safety>,
@@ -40,6 +50,18 @@ pub struct Engine {
     storage: Mutex<Option<crate::retention::TaskStorage>>,
     last_auto_prune: std::sync::Mutex<Option<std::time::Instant>>,
 }
+pub(crate) struct DownloadGuard<'a> {
+    engine: &'a Engine,
+    count: &'a AtomicUsize,
+}
+
+impl Drop for DownloadGuard<'_> {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::SeqCst);
+        self.engine.changed();
+    }
+}
+
 /// Holds admission closed while all profiles are checked before an idle-only shutdown.
 pub(crate) struct IdleShutdownGuard<'a> {
     engine: &'a Engine,
@@ -220,10 +242,18 @@ impl Engine {
                 })
                 .ok(),
             data,
+            scratch: work_directory.as_ref().map(|root| {
+                let owner = blake3::keyed_hash(&fingerprint_key, b"macrun task workspaces");
+                Scratch::worker(root, &owner.to_hex().as_str()[..16])
+            }),
             work_directory,
             config,
             submissions: Arc::new(Mutex::new(())),
             tasks: Mutex::new(BTreeMap::new()),
+            stopping: AtomicBool::new(false),
+            file_downloads: AtomicUsize::new(0),
+            artifact_downloads: AtomicUsize::new(0),
+            download_stop: CancellationToken::new(),
             backends,
             policy: Mutex::new(policy),
             safety: Mutex::new(safety),
@@ -240,6 +270,107 @@ impl Engine {
     pub(crate) fn work_directory(&self) -> Option<&std::path::Path> {
         self.work_directory.as_deref()
     }
+    fn scratch(&self) -> Result<&Scratch> {
+        self.scratch
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("worker has no managed work directory"))
+    }
+
+    pub(crate) fn pin_workspace(&self, path: &Path) -> Result<Option<ScratchUse>> {
+        let Some(work) = &self.work_directory else {
+            return Ok(None);
+        };
+        let reserved = work.join(crate::server_work::WORKER_STORAGE);
+        let resolved = crate::workspace::resolve(path)?;
+        if !path.starts_with(&reserved) && !resolved.starts_with(&reserved) {
+            return Ok(None);
+        }
+        self.scratch()?.pin(path)?.map(Some).ok_or_else(|| {
+            Fault::new(
+                "path_denied",
+                "select a managed workspace owned by this worker connection",
+            )
+            .into()
+        })
+    }
+
+    pub(crate) fn sync_state(&self, root: &Path) -> PathBuf {
+        if self
+            .scratch
+            .as_ref()
+            .is_some_and(|scratch| root.starts_with(scratch.root()))
+        {
+            return root.join(".macrun/mirror");
+        }
+        self.data.join("mirrors").join(
+            blake3::hash(root.to_string_lossy().as_bytes())
+                .to_hex()
+                .as_str(),
+        )
+    }
+
+    fn protected_workspaces(data: &Path, scratch: &Scratch) -> Result<Vec<PathBuf>> {
+        let mut paths = Vec::new();
+        for entry in std::fs::read_dir(data.join("tasks"))? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let result = match std::fs::read(entry.path().join("result.json")) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let result: Value = serde_json::from_slice(&result)?;
+            if result["kind"] != "exec.start" {
+                continue;
+            }
+            let running = result["ended_at"].is_null();
+            let journal = match std::fs::symlink_metadata(entry.path().join("process.json")) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error.into()),
+            };
+            if running || journal {
+                for field in ["workspace_root", "cwd"] {
+                    if let Some(path) = result["arguments"][field].as_str().map(PathBuf::from)
+                        && path.starts_with(scratch.root())
+                    {
+                        paths.push(path);
+                    }
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    async fn scratch_operation(&self, operation: &str, args: Value) -> Result<Value> {
+        let scratch = self.scratch()?.clone();
+        // Serialize deletion with admission so an interrupted dispatch and its
+        // process journal cannot appear between the recovery scan and cleanup.
+        let admission = if matches!(operation, "remove" | "sweep") {
+            Some(self.submissions.clone().lock_owned().await)
+        } else {
+            None
+        };
+        let data = self.data.clone();
+        let operation = operation.to_owned();
+        wire::blocking(move || {
+            let _admission = admission;
+            let protected = if _admission.is_some() {
+                Self::protected_workspaces(&data, &scratch)?
+            } else {
+                Vec::new()
+            };
+            if operation == "sweep" {
+                scratch.sweep(now(), &protected)
+            } else {
+                scratch.operate(&operation, &args, &protected)
+            }
+        })
+        .await?
+    }
+
     fn fingerprint(&self, a: &Value) -> Result<String> {
         Ok(
             blake3::keyed_hash(&self.fingerprint_key, &serde_json::to_vec(a)?)
@@ -257,8 +388,16 @@ impl Engine {
         self.policy.lock().await.clone()
     }
     async fn check_admission(&self, kind: &str) -> Result<()> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(Fault::new("busy", "worker is shutting down").into());
+        }
         let p = self.policy.lock().await;
-        if p.paused {
+        if p.paused
+            && !matches!(
+                kind,
+                "file.download" | "artifact.download" | "file.read" | "file.list" | "file.image"
+            )
+        {
             return Err(crate::model::Fault::new("busy", "worker paused by local user").into());
         }
         if matches!(kind, "mcp.call" | "desktop.sequence") && !p.desktop_enabled {
@@ -420,7 +559,14 @@ impl Engine {
         }
         Ok(())
     }
-    pub(crate) async fn sync_root(&self, path: &str) -> Result<PathBuf> {
+    pub(crate) async fn sync_root(&self, path: &str, keep: bool) -> Result<PathBuf> {
+        self.check_admission("sync").await?;
+        if path.is_empty() {
+            let scratch = self.scratch()?.clone();
+            let created =
+                wire::blocking(move || scratch.create(Some("sync"), now(), keep)).await??;
+            return Ok(PathBuf::from(string(&created, "path")?));
+        }
         let safety = self.safety.lock().await;
         let root = safety.work_path(Some(path))?;
         anyhow::ensure!(
@@ -430,7 +576,7 @@ impl Engine {
                 "relative sync destinations require a configured working directory"
             )
         );
-        Ok(root)
+        crate::workspace::resolve(&root)
     }
     pub async fn restart_backend(&self, name: &str) -> Result<Value> {
         let slot = self
@@ -551,13 +697,42 @@ impl Engine {
         self.changed();
         result
     }
-    pub async fn active_count(&self) -> usize {
-        self.tasks.lock().await.len()
+    pub(crate) async fn begin_download(&self, kind: &str) -> Result<Option<DownloadGuard<'_>>> {
+        if kind == "file.upload" {
+            return Ok(None);
+        }
+        let _admission = self.submissions.lock().await;
+        self.check_admission(kind).await?;
+        let count = if kind == "artifact.download" {
+            &self.artifact_downloads
+        } else {
+            &self.file_downloads
+        };
+        count.fetch_add(1, Ordering::SeqCst);
+        self.changed();
+        Ok(Some(DownloadGuard {
+            engine: self,
+            count,
+        }))
     }
+
+    pub(crate) fn download_stop(&self) -> &CancellationToken {
+        &self.download_stop
+    }
+
+    fn downloads_active(&self) -> bool {
+        self.file_downloads.load(Ordering::SeqCst) > 0
+            || self.artifact_downloads.load(Ordering::SeqCst) > 0
+    }
+
+    pub async fn active_count(&self) -> usize {
+        self.tasks.lock().await.len() + self.artifact_downloads.load(Ordering::SeqCst)
+    }
+
     pub(crate) async fn reserve_idle_shutdown(&self) -> Result<IdleShutdownGuard<'_>> {
         let admission = self.submissions.lock().await;
         anyhow::ensure!(
-            self.tasks.lock().await.is_empty(),
+            !self.downloads_active() && self.tasks.lock().await.is_empty(),
             "仍有任务运行，请等待任务结束后再添加服务器"
         );
         Ok(IdleShutdownGuard {
@@ -565,18 +740,34 @@ impl Engine {
             _admission: admission,
         })
     }
+
+    async fn close_admission(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.policy.lock().await.paused = true;
+        self.changed();
+    }
+
+    pub(crate) async fn stop_admission(&self) {
+        let _admission = self.submissions.lock().await;
+        self.close_admission().await;
+    }
+
     pub async fn shutdown(&self) -> Result<()> {
+        self.stop_admission().await;
         self.backend_stop.lock().await.cancel();
-        {
-            let _admission = self.submissions.lock().await;
-            self.policy.lock().await.paused = true;
-            for cancel in self.tasks.lock().await.values() {
-                cancel.cancel();
-            }
-            self.changed();
+        // An idle-only caller already reserved admission. For a forced stop,
+        // leave the transport open briefly so existing downloads can finish.
+        let mut changes = self.subscribe();
+        let _ = tokio::time::timeout(Duration::from_secs(15), async {
+            while self.downloads_active() && changes.changed().await.is_ok() {}
+        })
+        .await;
+        self.download_stop.cancel();
+        for cancel in self.tasks.lock().await.values() {
+            cancel.cancel();
         }
         tokio::time::timeout(Duration::from_secs(10), async {
-            while self.active_count().await > 0 {
+            while self.active_count().await > 0 || self.downloads_active() {
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
         })
@@ -623,7 +814,21 @@ impl Engine {
         }
     }
     pub async fn prune_history(&self) -> Result<Value> {
-        self.prune_history_inner(None).await
+        let value = self.prune_history_inner(None).await?;
+        if self.scratch.is_some() {
+            match self.scratch_operation("sweep", Value::Null).await {
+                Ok(report) if report["removed"] != 0 || report["errors"] != 0 => {
+                    crate::logging::event("worker", "workspace_cleanup", report);
+                }
+                Err(error) => crate::logging::event(
+                    "worker",
+                    "workspace_cleanup_failed",
+                    json!({"error":error.to_string()}),
+                ),
+                _ => {}
+            }
+        }
+        Ok(value)
     }
     async fn prune_history_inner(&self, completed: Option<&str>) -> Result<Value> {
         let admission = self.submissions.clone().lock_owned().await;
@@ -998,19 +1203,35 @@ impl Engine {
                 wire::persist(&p, &record).await?;
                 Ok(json!({"recorded":true}))
             }
+            _ if kind.starts_with("workspace.scratch.") => {
+                let operation = kind.trim_start_matches("workspace.scratch.");
+                anyhow::ensure!(
+                    matches!(operation, "create" | "remove" | "list"),
+                    "unknown scratch operation"
+                );
+                if operation == "create" {
+                    self.check_admission("file.write").await?;
+                }
+                self.scratch_operation(operation, a).await
+            }
             _ if kind.starts_with("file.") => {
                 let (ident, cancel) = self.begin_external(kind, a.clone()).await?;
-                let lease = {
+                let lease = (|| {
                     let mut paths = vec![expand(string(&a, "path")?)];
                     if kind == "file.move" {
                         paths.push(expand(string(&a, "destination")?));
                     }
-                    if matches!(kind, "file.write" | "file.move") {
+                    let guards = paths
+                        .iter()
+                        .map(|path| self.pin_workspace(path))
+                        .collect::<Result<Vec<_>>>()?;
+                    let lease = if matches!(kind, "file.write" | "file.move") {
                         crate::workspace::Lease::acquire(&paths)
                     } else {
                         crate::workspace::Lease::pin(&paths)
-                    }
-                };
+                    }?;
+                    Ok::<_, anyhow::Error>((guards, lease))
+                })();
                 let r = if let Err(e) = lease {
                     Err(e)
                 } else {
@@ -1075,6 +1296,13 @@ impl Engine {
                 if !a[field].is_null() {
                     string(&a, field)?;
                 }
+            }
+            anyhow::ensure!(
+                a.get("keep_workspace").is_none_or(Value::is_boolean),
+                "keep_workspace must be a boolean"
+            );
+            if a["keep_workspace"] == false {
+                a.as_object_mut().unwrap().remove("keep_workspace");
             }
             if let Some(outputs) = a.get("outputs") {
                 let outputs: Vec<String> = serde_json::from_value(outputs.clone())?;
@@ -1148,22 +1376,57 @@ impl Engine {
             if v["kind"] != kind || v["request_fingerprint"] != request_fingerprint {
                 bail!("request_id already belongs to a different operation");
             }
-            return Ok(json!({"task_id":task_id,"status":v["status"],"duplicate":true}));
+            let mut duplicate = json!({"task_id":task_id,"status":v["status"],"duplicate":true});
+            if let Some(workspace) = v.get("managed_workspace") {
+                duplicate["managed_workspace"] = workspace.clone();
+            }
+            return Ok(duplicate);
         }
         self.check_admission(kind).await?;
         if self.tasks.lock().await.len() >= 128 {
             return Err(crate::model::Fault::new("busy", "task capacity reached").into());
         }
+        let mut allocated = None;
+        let mut workspace_guards = Vec::new();
         if kind == "exec.start" {
-            let safety = self.safety.lock().await;
-            let workspace = a["workspace_root"]
+            let safety = self.safety.lock().await.clone();
+            let mut workspace = a["workspace_root"]
                 .as_str()
                 .map(|path| safety.work_path(Some(path)))
                 .transpose()?;
-            let cwd = match (a["cwd"].as_str(), &workspace) {
+            let automatic = workspace.is_none() && a["cwd"].is_null() && self.scratch.is_some();
+            let mut cwd = match (a["cwd"].as_str(), &workspace) {
                 (None, Some(root)) => root.clone(),
+                (None, None) if automatic => {
+                    anyhow::ensure!(
+                        a["snapshot"] != true && a["generation"].is_null(),
+                        "snapshot or generation requires a synchronized workspace"
+                    );
+                    let scratch = self.scratch()?.clone();
+                    // Declared outputs are retained until the caller collects them.
+                    let keep = a["keep_workspace"] == true || a.get("outputs").is_some();
+                    let created =
+                        wire::blocking(move || scratch.create(Some("exec"), now(), keep)).await??;
+                    let path = PathBuf::from(string(&created, "path")?);
+                    allocated = Some(created);
+                    path
+                }
                 (path, _) => safety.work_path(path)?,
             };
+            anyhow::ensure!(
+                a["keep_workspace"] != true || automatic,
+                "keep_workspace requires an automatically allocated workspace; use scratch --keep for a shared task workspace"
+            );
+            if let Some(guard) = self.pin_workspace(&cwd)? {
+                cwd = crate::workspace::resolve(&cwd)?;
+                workspace_guards.push(guard);
+            }
+            if let Some(root) = workspace.as_mut()
+                && let Some(guard) = self.pin_workspace(root)?
+            {
+                *root = crate::workspace::resolve(root)?;
+                workspace_guards.push(guard);
+            }
             a["cwd"] = json!(cwd);
             if let Some(root) = workspace {
                 a["workspace_root"] = json!(root);
@@ -1210,13 +1473,24 @@ impl Engine {
         let needs_approval = needs_approval && rule.is_none();
         let capture = self.metrics_capture(&a);
         let mut initial = json!({"task_id":task_id,"kind":kind,"arguments":redact_arguments(&a),"request_fingerprint":request_fingerprint,"status":"accepted","started_at":now(),"result_path":path,"output_path":dir.join("output.log")});
+        if let Some(workspace) = &allocated {
+            initial["managed_workspace"] = workspace.clone();
+        }
         if let Some(tier) = tier {
             initial["desktop_tier"] = json!(tier);
         }
         if let Some(rule) = rule {
             initial["approved_by_rule"] = json!(rule);
         }
-        wire::persist(&path, &initial).await?;
+        if let Err(error) = wire::persist(&path, &initial).await {
+            drop(workspace_guards);
+            if let Some(workspace) = &allocated {
+                let scratch = self.scratch()?.clone();
+                let path = PathBuf::from(string(workspace, "path")?);
+                let _ = wire::blocking(move || scratch.remove(&path, &[])).await;
+            }
+            return Err(error);
+        }
         let cancel = CancellationToken::new();
         let approval = if needs_approval {
             let (sender, rx) = tokio::sync::oneshot::channel();
@@ -1242,6 +1516,7 @@ impl Engine {
         let ident = task_id.clone();
         let kind = kind.to_owned();
         tokio::spawn(async move {
+            let workspace_guards = workspace_guards;
             let mut result = initial;
             if let Some(reserved) = &reservation {
                 capture.update(|m| m.parent_task_id = Some(reserved.parent_task_id.clone()));
@@ -1354,14 +1629,17 @@ impl Engine {
                     "exit_code":result.pointer("/result/exit_code")
                 }),
             );
+            drop(workspace_guards);
             engine.prune_after_task(&ident).await;
             engine.approvals.lock().await.remove(&ident);
             engine.tasks.lock().await.remove(&ident);
             engine.changed();
         });
-        Ok(
-            json!({"task_id":task_id,"status":"accepted","result_path":self.directory(&task_id)?.join("result.json")}),
-        )
+        let mut accepted = json!({"task_id":task_id,"status":"accepted","result_path":self.directory(&task_id)?.join("result.json")});
+        if let Some(workspace) = allocated {
+            accepted["managed_workspace"] = workspace;
+        }
+        Ok(accepted)
     }
     async fn command(
         &self,
@@ -1404,11 +1682,7 @@ impl Engine {
         if a["snapshot"] == true {
             let _phase = crate::metrics::phase("snapshot_copy");
             let generation = crate::workspace::generation(&root)?;
-            let state = self.data.join("mirrors").join(
-                blake3::hash(root.to_string_lossy().as_bytes())
-                    .to_hex()
-                    .as_str(),
-            );
+            let state = self.sync_state(&crate::workspace::resolve(&root)?);
             let source = root.clone();
             let destination = match &self.work_directory {
                 Some(work) => {
@@ -1436,9 +1710,30 @@ impl Engine {
         let _lease = lease;
         let mut env: BTreeMap<String, String> =
             serde_json::from_value(a.get("env").cloned().unwrap_or(json!({})))?;
-        if safety.restrict_paths {
-            env.entry("TMPDIR".into())
-                .or_insert_with(|| run_cwd.to_string_lossy().into_owned());
+        let actual_cwd = std::fs::canonicalize(&run_cwd)?;
+        let isolated = a["snapshot"] == true
+            || self
+                .scratch
+                .as_ref()
+                .is_some_and(|scratch| actual_cwd.starts_with(scratch.root()));
+        if isolated {
+            for (key, value) in crate::server_work::isolated_shell_environment(&actual_cwd)? {
+                let value = value.to_string_lossy().into_owned();
+                if key.starts_with("XDG_") {
+                    env.entry(key.into()).or_insert(value);
+                } else {
+                    env.insert(key.into(), value);
+                }
+            }
+        } else {
+            if safety.restrict_paths {
+                env.entry("TMPDIR".into())
+                    .or_insert_with(|| actual_cwd.to_string_lossy().into_owned());
+            }
+            env.insert(
+                "MACRUN_WORKSPACE".into(),
+                actual_cwd.to_string_lossy().into_owned(),
+            );
         }
         let (program, args) = process::shell_command(
             string(a, "command")?,
@@ -1461,7 +1756,7 @@ impl Engine {
         let r = process::run_command_until(
             program,
             &args,
-            &run_cwd,
+            &actual_cwd,
             &env,
             deadline,
             cancel,
@@ -1509,7 +1804,7 @@ impl Engine {
                 });
             }
         }
-        Ok(json!({"exit_code":r?,"workspace":run_cwd,"snapshot":a["snapshot"]==true}))
+        Ok(json!({"exit_code":r?,"workspace":actual_cwd,"snapshot":a["snapshot"]==true}))
     }
     fn run_sequence(
         self: Arc<Self>,

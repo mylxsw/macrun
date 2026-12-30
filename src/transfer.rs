@@ -59,10 +59,11 @@ pub async fn serve<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     out: &mut W,
     engine: &Arc<Engine>,
 ) -> Result<bool> {
+    let _download = engine.begin_download(kind).await?;
     serve_observed(kind, args, input, out, engine, None, None).await
 }
 #[allow(clippy::too_many_arguments)]
-pub async fn serve_observed<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+pub(crate) async fn serve_observed<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     kind: &str,
     args: &Value,
     input: &mut R,
@@ -88,12 +89,27 @@ pub async fn serve_observed<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     } else {
         crate::config::expand(string(args, "path")?)
     };
+    // Hold the source through the terminal response, including an interrupted
+    // transfer and any metrics persistence that follows.
+    let _workspace = if artifact {
+        None
+    } else {
+        engine.pin_workspace(&path)?
+    };
+    let source = Arc::new(if kind == "file.upload" {
+        crate::workspace::Lease::acquire(std::slice::from_ref(&path))?
+    } else {
+        crate::workspace::Lease::pin(std::slice::from_ref(&path))?
+    });
     let record = if artifact {
         None
     } else {
         Some(engine.begin_external(kind, json!({"path":path})).await?)
     };
-    let cancel = record.as_ref().map(|(_, c)| c.clone()).unwrap_or_default();
+    let cancel = record
+        .as_ref()
+        .map(|(_, c)| c.clone())
+        .unwrap_or_else(|| engine.download_stop().clone());
     let capture = engine.metrics_capture(args);
     capture.update(|m| {
         m.transport = transport.map(str::to_owned);
@@ -110,11 +126,7 @@ pub async fn serve_observed<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         m.parent_task_id = artifact.then(|| args["task_id"].as_str().unwrap_or("").to_owned());
     });
     let operation = async {
-        let _lease = Arc::new(if kind == "file.upload" {
-            crate::workspace::Lease::acquire(std::slice::from_ref(&path))?
-        } else {
-            crate::workspace::Lease::pin(std::slice::from_ref(&path))?
-        });
+        let lease = &source;
         if kind == "file.upload" {
             let size = args["size"]
                 .as_u64()
@@ -179,7 +191,7 @@ pub async fn serve_observed<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 ensure!(hash==expected,"transfer checksum mismatch");
                 // Cancellation cannot release the destination lease while an
                 // already-started publish is still running on a blocking thread.
-                let (from,to,meta,lease)=(temporary.clone(),path.clone(),journal.clone(),_lease.clone());
+                let (from,to,meta,lease)=(temporary.clone(),path.clone(),journal.clone(),lease.clone());
                 crate::wire::blocking(move || {
                     let _phase=crate::metrics::phase("publish");
                     let _lease=lease;
@@ -204,6 +216,12 @@ pub async fn serve_observed<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             let mut file = tokio::fs::File::open(&path).await?;
             let before = file.metadata().await?;
             ensure!(before.is_file(), "path is not a regular file");
+            if artifact && let Some(directory) = path.parent() {
+                // Renew retry grace at dispatch, so an interrupted worker
+                // restart cannot make an old artifact immediately expire.
+                let _ = std::fs::File::open(directory)
+                    .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+            }
             let offset = args["offset"].as_u64().unwrap_or(0);
             crate::metrics::set("bytes", "full_file", before.len());
             crate::metrics::set("bytes", "resume_offset", offset);
@@ -261,6 +279,10 @@ pub async fn serve_observed<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         .scope(tokio::time::timeout(Duration::from_secs(3600), operation))
         .await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("transfer overall timeout")));
+    if artifact && let Some(directory) = path.parent() {
+        let _ = std::fs::File::open(directory)
+            .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+    }
     crate::logging::event(
         "worker",
         "transfer_finished",
@@ -284,21 +306,31 @@ pub async fn serve_observed<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             crate::logging::event("worker", "metrics_attempt_failed", json!({}));
         }
     }
-    match result {
-        Ok(value) => {
-            status(out, value).await?;
-            Ok(true)
+    let reply = async {
+        match result {
+            Ok(value) => {
+                status(out, value).await?;
+                Ok(true)
+            }
+            Err(error) => {
+                wire::send(
+                    out,
+                    &Reply::Error {
+                        error: Fault::new("transfer_failed", error),
+                    },
+                )
+                .await?;
+                Ok(false)
+            }
         }
-        Err(error) => {
-            wire::send(
-                out,
-                &Reply::Error {
-                    error: Fault::new("transfer_failed", error),
-                },
-            )
-            .await?;
-            Ok(false)
+    };
+    if kind != "file.upload" {
+        tokio::select! {
+            result=reply=>result,
+            _=engine.download_stop().cancelled()=>Ok(false),
         }
+    } else {
+        reply.await
     }
 }
 

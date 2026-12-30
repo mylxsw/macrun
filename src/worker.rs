@@ -162,9 +162,10 @@ pub async fn worker_profiles(
         jobs.push((profile, endpoint, token, engine, tx));
     }
     let mut tasks = tokio::task::JoinSet::new();
+    let disconnect = CancellationToken::new();
     for (profile, endpoint, token, engine, connection) in jobs {
         let lock = sync_lock.clone();
-        let stop = shutdown.clone();
+        let stop = disconnect.clone();
         let client = client_id.clone();
         tasks.spawn(async move {
             run_connection(
@@ -209,12 +210,18 @@ pub async fn worker_profiles(
     };
     shutdown.cancel();
     for engine in &engines {
-        if let Err(error) = engine.shutdown().await
+        engine.stop_admission().await;
+    }
+    for result in
+        futures_util::future::join_all(engines.iter().map(|engine| engine.shutdown())).await
+    {
+        if let Err(error) = result
             && outcome.is_ok()
         {
             outcome = Err(error);
         }
     }
+    disconnect.cancel();
     while let Some(result) = tasks.join_next().await {
         let result = result.map_err(anyhow::Error::from).and_then(|r| r);
         if outcome.is_ok() {
@@ -272,7 +279,7 @@ async fn session(conn: crate::transport::Connection, state: &Session) -> Result<
     } = state;
     let (mut out, mut input) = conn.open_bi().await?;
     out.set_priority(10)?;
-    let status = json!({"ready":true,"transport":conn.name(),"platform":std::env::consts::OS,"version":env!("CARGO_PKG_VERSION"),"instance":instance,"client_id":client_id,"work_directory":engine.work_directory(),"capabilities":["sync_stream_v1", "sync_delta_pack_v1","binary_transfer_v1","artifact_refs_v1","performance_metrics_v1",WORKSPACE_PATHS],"name":sysinfo::System::host_name().unwrap_or_else(||"Macrun client".into())});
+    let status = json!({"ready":true,"transport":conn.name(),"platform":std::env::consts::OS,"version":env!("CARGO_PKG_VERSION"),"instance":instance,"client_id":client_id,"work_directory":engine.work_directory(),"capabilities":["sync_stream_v1", "sync_delta_pack_v1","binary_transfer_v1","artifact_refs_v1","performance_metrics_v1",WORKSPACE_PATHS,crate::server_work::MANAGED_WORKSPACE],"name":sysinfo::System::host_name().unwrap_or_else(||"Macrun client".into())});
     wire::send(
         &mut out,
         &Control::Hello {
@@ -310,7 +317,7 @@ async fn session(conn: crate::transport::Connection, state: &Session) -> Result<
     loop {
         tokio::select! {
             m=rx.recv()=>{if let Control::Heartbeat{..}=m.ok_or_else(||anyhow::anyhow!("control closed"))?? {last=now();}},
-            stream=conn.accept_bi()=>{let (out,input)=stream?;let e=engine.clone();let o=opts.clone();let c=conn.clone();let lock=sync_lock.clone();let source=connection_id.to_owned();tokio::spawn(async move {if handle(out,input,c,o,e,lock,source).await.is_err(){crate::logging::event("worker", "request_error", json!({"reason":"request_decode_or_transport_failed"}));}});},
+            stream=conn.accept_bi()=>{let (out,input)=stream?;let e=engine.clone();let c=conn.clone();let lock=sync_lock.clone();let source=connection_id.to_owned();tokio::spawn(async move {if handle(out,input,c,e,lock,source).await.is_err(){crate::logging::event("worker", "request_error", json!({"reason":"request_decode_or_transport_failed"}));}});},
             _=tick.tick()=>{connection.send_modify(|s|s.rtt_ms=conn.rtt().map(|r|r.as_millis() as u64));if now()-last>15000{conn.close(1u32.into(),b"heartbeat timeout");anyhow::bail!("heartbeat timeout");}wire::send(&mut out,&Control::Heartbeat{status:status.clone()}).await?;},
             _=conn.closed()=>break,
         }
@@ -321,7 +328,6 @@ async fn handle(
     mut out: crate::transport::SendStream,
     mut input: crate::transport::RecvStream,
     conn: crate::transport::Connection,
-    opts: Options,
     engine: Arc<Engine>,
     lock: Arc<Mutex<()>>,
     source: String,
@@ -349,6 +355,18 @@ async fn handle(
     let mut log = crate::logging::Operation::new("worker", &task.request.kind, &task.job_id);
     log.context(&task.request.args);
     if crate::transfer::supported(&task.request.kind) {
+        let download = match engine.begin_download(&task.request.kind).await {
+            Ok(guard) => guard,
+            Err(error) => {
+                let error = error
+                    .downcast_ref::<Fault>()
+                    .cloned()
+                    .unwrap_or_else(|| Fault::new("transfer_failed", error.to_string()));
+                log.send(&mut out, &Reply::Error { error }).await?;
+                out.finish()?;
+                return Ok(());
+            }
+        };
         let transfer = crate::transfer::serve_observed(
             &task.request.kind,
             &task.request.args,
@@ -372,6 +390,12 @@ async fn handle(
             }
         }
         out.finish()?;
+        if download.is_some() {
+            tokio::select! {
+                _=engine.download_stop().cancelled()=>{},
+                _=tokio::time::timeout(Duration::from_secs(5),out.stopped())=>{},
+            }
+        }
         return Ok(());
     }
     if task.request.kind != "sync" {
@@ -391,8 +415,23 @@ async fn handle(
     }
     // Resolve on the worker before negotiating the manifest, using its current
     // directory settings rather than the server's filesystem or home directory.
-    match engine.sync_root(&task.project.remote_root).await {
-        Ok(root) => task.project.remote_root = root.to_string_lossy().into_owned(),
+    let managed = task.project.remote_root.is_empty();
+    let resolved = async {
+        let root = engine
+            .sync_root(
+                &task.project.remote_root,
+                task.request.args["keep_workspace"] == true,
+            )
+            .await?;
+        let guard = engine.pin_workspace(&root)?;
+        Ok::<_, anyhow::Error>((root, guard))
+    }
+    .await;
+    let _workspace_guard = match resolved {
+        Ok((root, guard)) => {
+            task.project.remote_root = root.to_string_lossy().into_owned();
+            guard
+        }
         Err(error) => {
             log.status("failed");
             if task.request.args["stream_sync"] == true
@@ -409,7 +448,7 @@ async fn handle(
             out.finish()?;
             return Ok(());
         }
-    }
+    };
     let capture = engine.metrics_capture(&json!({"remote_root":task.project.remote_root}));
     capture.update(|m| {
         m.remote_job_id = Some(task.job_id.clone());
@@ -423,15 +462,7 @@ async fn handle(
             let _phase = crate::metrics::phase("manifest_receive");
             if task.request.args["stream_sync"] == true {
                 let root = task.project.root();
-                let state = opts
-                    .data
-                    .join("mirrors")
-                    .join(
-                        blake3::hash(root.to_string_lossy().as_bytes())
-                            .to_hex()
-                            .as_str(),
-                    )
-                    .join("manifest.json");
+                let state = engine.sync_state(&root).join("manifest.json");
                 let cached = crate::wire::blocking(move || sync::read_manifest(&state)).await?;
                 let matched = cached.as_ref().ok().is_some_and(|m| {
                     sync::digest(m).ok().as_deref() == task.request.args["manifest_digest"].as_str()
@@ -519,9 +550,16 @@ async fn handle(
             })
             .await
     });
+    if managed {
+        detail(
+            &tx,
+            json!({"workspace_root":task.project.remote_root,"managed_workspace":true}),
+        )
+        .await;
+    }
     let r = capture
         .scope(receive_sync(
-            &task, &mut input, &conn, &opts, &cancel, &tx, &engine, &ident,
+            &task, &mut input, &conn, &cancel, &tx, &engine, &ident,
         ))
         .await;
     engine
@@ -543,7 +581,6 @@ async fn receive_sync(
     task: &Task,
     input: &mut crate::transport::RecvStream,
     conn: &crate::transport::Connection,
-    opts: &Options,
     cancel: &CancellationToken,
     tx: &mpsc::Sender<Event>,
     engine: &Engine,
@@ -552,11 +589,7 @@ async fn receive_sync(
     if let Some(manifest) = task.manifest.clone() {
         progress(tx, "syncing").await;
         let root = task.project.root();
-        let state = opts.data.join("mirrors").join(
-            blake3::hash(root.to_string_lossy().as_bytes())
-                .to_hex()
-                .as_str(),
-        );
+        let state = engine.sync_state(&root);
         let lease = Arc::new(
             crate::workspace::Lease::acquire(std::slice::from_ref(&root)).map_err(sync_error)?,
         );
