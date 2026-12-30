@@ -18,7 +18,7 @@ macrun scratch --worker --remove "$WORK"
 macrun scratch --remove "$(dirname "$PNG")"
 ```
 
-With MCP use `workspace_scratch`, `exec_start` with the same workspace root and command, and `task_get` to verify completion. `file_image` can read the resulting PNG. For a local HTML file inside the workspace, pass an absolute `file://` URL. The helper can read assets beside that file and in its subdirectories. The capture starts after the main navigation finishes. The optional viewport size defaults to `1280,900` points. PNG pixel dimensions can scale with the display.
+With MCP use `workspace_scratch`, `exec_start` with the same workspace root and command, and `task_get` to verify completion. `file_image` can read the resulting PNG. For a local HTML file inside the workspace, pass an absolute `file://` URL. The helper can read assets beside that file and in its subdirectories. Local URLs retain their query and fragment. Capture waits for two animation frames and font readiness after navigation. Hidden documents can suspend frame callbacks, so the helper provides a 32 ms timer fallback for the main frame. This is a viewport snapshot, not a measurement of real-time animation. For app-specific readiness or timing, use the CDP path below. The optional viewport size defaults to `1280,900` points. PNG pixel dimensions can scale with the display.
 
 ## Chrome on a trusted local Mac
 

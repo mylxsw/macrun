@@ -49,6 +49,35 @@ final class Capture: NSObject, WKNavigationDelegate {
     init(width: Int, height: Int, output: URL) {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
+        // A hidden view may suspend animation frames even after didFinish.
+        // Give hidden documents a timer fallback, preserving cancellation.
+        let frames = """
+        (() => {
+          const request = window.requestAnimationFrame.bind(window);
+          const cancel = window.cancelAnimationFrame.bind(window);
+          const pending = new Map();
+          window.requestAnimationFrame = callback => {
+            if (!document.hidden || typeof callback !== "function") return request(callback);
+            const deliver = timestamp => {
+              if (!pending.has(id)) return;
+              window.cancelAnimationFrame(id);
+              callback(timestamp);
+            };
+            const id = request(deliver);
+            pending.set(id, setTimeout(() => deliver(performance.now()), 32));
+            return id;
+          };
+          window.cancelAnimationFrame = id => {
+            if (pending.has(id)) {
+              clearTimeout(pending.get(id));
+              pending.delete(id);
+            }
+            cancel(id);
+          };
+        })();
+        """
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: frames, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         view = WKWebView(frame: CGRect(x: 0, y: 0, width: width, height: height), configuration: configuration)
         self.output = output
         super.init()
@@ -59,14 +88,32 @@ final class Capture: NSObject, WKNavigationDelegate {
         if url.isFileURL {
             let file = url.resolvingSymlinksInPath().standardizedFileURL
             guard isInWorkspace(file) else { fail("local HTML must be inside the task directory") }
-            view.loadFileURL(file, allowingReadAccessTo: file.deletingLastPathComponent())
+            // Resolve the path for access checks without dropping the page route.
+            guard let input = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  var target = URLComponents(url: file, resolvingAgainstBaseURL: false) else {
+                fail("invalid local URL")
+            }
+            target.percentEncodedQuery = input.percentEncodedQuery
+            target.percentEncodedFragment = input.percentEncodedFragment
+            guard let page = target.url else { fail("invalid local URL") }
+            view.loadFileURL(page, allowingReadAccessTo: file.deletingLastPathComponent())
         } else {
             view.load(URLRequest(url: url, timeoutInterval: 25))
         }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        webView.takeSnapshot(with: nil) { image, error in
+        webView.callAsyncJavaScript("""
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            await document.fonts.ready;
+            """, arguments: [:], in: nil, in: .page) { result in
+            if case .failure(let error) = result { fail(error.localizedDescription) }
+            self.snapshot()
+        }
+    }
+
+    private func snapshot() {
+        view.takeSnapshot(with: nil) { image, error in
             if let error { fail(error.localizedDescription) }
             guard let tiff = image?.tiffRepresentation,
                   let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else {
