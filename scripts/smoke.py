@@ -262,11 +262,13 @@ try:
  kept_worker=pathlib.Path(cli('scratch','--worker','--keep'))
  (kept_worker/'uncollected').write_text('keep')
  age(expired_host);age(expired_worker.parent);age(kept_worker.parent)
- isolated=call('exec.start',command='echo started; sleep 20; echo should-not-run >> restart-count',keep_workspace=True)
+ isolated=call('exec.start',command='echo started; sleep 60; echo should-not-run >> restart-count',keep_workspace=True)
  task=isolated['task_id'];running_dir=pathlib.Path(isolated['managed_workspace']['path'])
+ journal=worker/'tasks'/task/'process.json'
  for _ in range(50):
-  if call('task.get',task_id=task).get('output',{}).get('text'):break
+  if call('task.get',task_id=task).get('output',{}).get('text') and journal.exists():break
   time.sleep(.05)
+ else:raise AssertionError('restart fixture command did not start')
  wrk.kill();wrk.wait();wrk=spawn(wrkargs)
  srv.kill();srv.wait();srv=spawn(srvargs);ready()
  # Wait until the NEW worker answers, not just stale connected status.
@@ -280,8 +282,23 @@ try:
  assert not (running_dir/'restart-count').exists() and running_dir.is_dir()
  assert not expired_worker.exists() and not expired_host.exists()
  assert (kept_worker/'uncollected').read_text()=='keep'
+ assert journal.exists(), 'first recovery must retain evidence of the interrupted process tree'
+ cli('scratch','--worker','--remove',str(running_dir),ok=False)
+ assert running_dir.is_dir()
+ # Reopen the same worker state after the first recovery signalled the
+ # process tree. Only a successful recovery may remove its journal.
+ wrk.terminate();wrk.wait(timeout=15);wrk=spawn(wrkargs)
+ for _ in range(180):
+  if not journal.exists():
+   try:
+    v=call('task.get',task_id=task)
+    if v['status']=='unknown' and v['recovery'] is None:break
+   except Exception:pass
+  time.sleep(.1)
+ else:raise AssertionError('second restart could not verify process-tree cleanup')
  for path in (kept_worker,running_dir):cli('scratch','--worker','--remove',str(path))
- print('PASS: restart recovery, startup expiry on server and worker, uncollected outputs preserved')
+ assert not running_dir.exists()
+ print('PASS: restart recovery protects unresolved process trees, second restart verifies release, startup expiry and held outputs')
 
  # A saved legacy policy cannot override the worker's fixed work directory.
  preserved=control('safety',restrict_paths=False,roots=[str(root)])
