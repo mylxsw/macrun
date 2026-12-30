@@ -26,7 +26,7 @@ macrun scratch --worker --remove "$WORK"
 macrun scratch --remove "$(dirname "$REPORT")"
 ```
 
-One-shot sync without `remote_root` creates a workspace and returns its `workspace_root`. `sync --watch` needs a fixed destination. A standalone `exec` returns `managed_workspace.path`; add `--output` or `--keep-workspace` so it waits for collection. A one-off `macrun scratch --run 'COMMAND'` runs in fresh server scratch and releases it on success. Failures print the retained path. Run `scratch --list` and `scratch --worker --list` to inspect either host. Unheld folders expire after 24 idle hours.
+One-shot sync without `remote_root` creates a workspace and returns its `workspace_root`. `sync --watch` needs a fixed destination. A standalone `exec` returns `managed_workspace.path`; add `--output` or `--keep-workspace` so it waits for collection. A one-off `macrun scratch --run 'COMMAND'` runs in fresh server scratch and releases it on success. When shell snippets need a temporary file, pass `mktemp "$TMPDIR/probe.XXXXXXXX"` so the file stays in the private scratch tree. Failures print the retained path. Run `scratch --list` and `scratch --worker --list` to inspect either host. Unheld folders expire after 24 idle hours.
 
 
 ## Commands, files and backend discovery

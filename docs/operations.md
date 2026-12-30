@@ -162,7 +162,10 @@ macrun scratch --remove "$REVIEW"
 
 ```sh
 ssh build-server 'macrun scratch --run "tar -xf /srv/inputs/source.tar && make test"'
-``` A new folder is removed when its command succeeds. `--keep` leaves it available to collect later. On failure the command prints the retained path. `--in` uses an existing scratch folder and leaves it available.
+macrun scratch --run 'probe=$(mktemp "$TMPDIR/probe.XXXXXXXX") && test -f "$probe"'
+```
+
+Use an explicit template inside `$TMPDIR` when calling `mktemp`. On macOS, the default and `-t` forms can select the system-managed temporary directory. A new folder is removed when its command succeeds. `--keep` leaves it available to collect later. On failure the command prints the retained path. `--in` uses an existing scratch folder and leaves it available.
 
 Omit `LOCAL` in `macrun download REMOTE` to create scratch and print the downloaded file's absolute path. Add `--keep` to hold it until collection. Relative destinations resolve under the server work directory, and absolute paths must be inside it. `--resume` requires an explicit destination. Upload sources may be anywhere the CLI has access. Omit `REMOTE` in `macrun upload LOCAL` to allocate a Worker workspace and print the absolute uploaded path; add `--keep` to retain it until removal.
 

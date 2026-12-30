@@ -136,7 +136,8 @@ try:
  isolate=r"""test "$PWD" = "$MACRUN_WORKSPACE" &&
   case "$HOME" in "$PWD"/*) ;; *) exit 41 ;; esac &&
   printf private > "$HOME/evidence" && printf relative > output &&
-  f=$(mktemp) && case "$f" in "$TMPDIR"/*) ;; *) exit 42 ;; esac &&
+  f=$(mktemp "$TMPDIR/probe.XXXXXXXX") && test -f "$f" &&
+  case "$f" in "$TMPDIR"/*) ;; *) exit 42 ;; esac &&
   case "$TMPDIR" in "$PWD"/*) printf isolated ;; *) exit 43 ;; esac"""
  assert cli('scratch','--run',isolate)=='isolated'
  sandboxed=call('exec.start',command=isolate,env={'TMPDIR':str(root),'HOME':str(root)})
@@ -144,6 +145,7 @@ try:
  isolated_dir=pathlib.Path(sandboxed['managed_workspace']['path'])
  assert (isolated_dir/'output').read_text()=='relative'
  assert (isolated_dir/'.macrun/h/evidence').read_text()=='private'
+ assert len(list((isolated_dir/'.macrun/t').glob('probe.*')))==1
  assert not (root/'evidence').exists()
  missing=isolated_dir/'missing'
  absent=done(call('exec.start',cwd=str(missing),command='touch unexpected')['task_id'])
