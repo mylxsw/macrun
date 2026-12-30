@@ -34,7 +34,7 @@ WORKER_CONFIG ?= worker.toml
 WORKSPACE ?= .
 INTERVAL_MS ?= 1000
 
-.PHONY: help deps doctor build build-client build-worker build-server server-image \
+.PHONY: help deps doctor build build-debug-berth build-client build-worker build-server server-image \
         check fmt fmt-check lint test smoke cross-smoke install init serve worker \
         status mcp sync sync-watch docker-check desktop-deps desktop-build desktop-dev
 
@@ -59,6 +59,9 @@ build: ## Build the current OS binary (release by default; PROFILE=debug support
 	@mkdir -p '$(CLIENT_DIST)'
 	cp '$(CARGO_BINARY)' '$(BINARY)'
 	@printf 'Built: %s\n' '$(BINARY)'
+
+build-debug-berth: ## Build the native debug CLI with a shared BuildBerth slot
+	@./scripts/build-debug-berth.sh
 
 build-client: build ## Build native CLI / Mac client (run on Mac for a Mac binary)
 

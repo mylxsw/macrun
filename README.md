@@ -274,6 +274,7 @@ Build commands run at the repository root. `make build` creates project-local fi
 | --- | --- |
 | `make deps` | Prepare Rust/tooling and fetch locked dependencies |
 | `make build-client` | Native executable: e.g. `dist/darwin-arm64/macrun` on Apple Silicon |
+| `make build-debug-berth` | Native debug CLI with a BuildBerth slot shared across clean Git Worktrees |
 | `make build-server PLATFORM=linux/amd64` | Linux x86-64 executable via Docker: `dist/linux-amd64/macrun` |
 | `make build-server PLATFORM=linux/arm64` | Linux ARM64 executable via Docker: `dist/linux-arm64/macrun` |
 | `make install PREFIX=/your/path` | Install the native executable into `/your/path/bin/macrun` |
@@ -282,6 +283,10 @@ Build commands run at the repository root. `make build` creates project-local fi
 | `make help` | All targets and configurable options |
 
 On Linux, native `make build` needs no Docker. For cross-platform builds, choose the **Linux server's architecture**, then copy and install that binary there. Docker-built binaries use Debian bookworm/glibc, not static musl. `PROFILE=debug` writes to `dist/debug/<platform>/macrun`; intermediate build files remain in `target/`.
+
+For optional [BuildBerth](https://github.com/mylxsw/buildberth) builds, add `buildberth` to `PATH` and run `make build-debug-berth` from a clean Git Worktree. Cargo keeps its incremental `target/` in the slot, and a successful build writes `dist/debug/<platform>/macrun` in the calling Worktree. For uncommitted edits or a plain Macrun-synced directory, run `make build PROFILE=debug`.
+
+To use one Macrun-managed Rust installation across Worktrees, set `MACRUN_TOOLS_ROOT` to the same private absolute directory outside the checkouts and run `make deps` once with that setting. With Rust already on `PATH`, use the same `CARGO_HOME` to share locked registry dependencies with other Rust projects.
 
 `make deps` does not install Xcode, Docker, Python or desktop tools. Python 3 is needed for smoke tests. On a Mac with Docker, `make cross-smoke` checks a Linux **amd64** container against the Mac worker; fixture tests are not real GUI acceptance tests.
 
