@@ -167,7 +167,7 @@ Copy the entire `skills/macrun` folder from the chosen revision:
 - Codex user scope: `~/.agents/skills/macrun/`.
 - Project scope: `<project>/.claude/skills/macrun/` or `<project>/.agents/skills/macrun/`.
 
-Inspect existing directories/symlinks first. If content already matches, do nothing; if different, compare and preserve customizations instead of silently overwriting. Verify `SKILL.md`, `references/cli.md`, and `agents/openai.yaml` arrived intact. Install on the machine where the agent runs, not only on the Mac worker.
+Inspect existing directories/symlinks first. If content already matches, do nothing; if different, compare and preserve customizations instead of silently overwriting. Verify `SKILL.md`, `references/`, `scripts/`, and `agents/openai.yaml` arrived intact. Install on the machine where the agent runs, not only on the Mac worker. For screenshot tasks, copy the bundled WebKit or Chrome helper into the workspace on the Mac that will run it.
 
 The Skill is guidance, not an MCP registration mechanism. In a fresh session, invoke `/macrun` (Claude) or `$macrun` (Codex), or request a task matching its description. Do not claim host discovery was tested solely because the files exist.
 

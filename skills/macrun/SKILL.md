@@ -62,6 +62,10 @@ There is no implicit synchronization before commands. Uncommitted source files a
 - Network loss does not cancel worker tasks or reset backend sessions. Worker restart marks unfinished tasks `unknown`; backend restart, cancellation or timeout can invalidate its session. Poll after reconnect rather than claiming the operation stopped.
 - `task_cancel` requests cancellation; query again to confirm state. Command process groups are terminated. Shell stdin is closed, and child processes are cleaned up when the command finishes: do not use `command &` as a persistent-service installation method.
 
+## Capture web pages on macOS
+
+For single web-page screenshots in a managed macOS Worker, use the bundled [nonpersistent WebKit helper](scripts/webkit-shot.swift). For CDP batches or Chrome-specific rendering, use the [isolated Chrome launcher](scripts/chrome-shot.sh) directly on an authorized, trusted Mac. Follow the [screenshot guide](references/screenshots.md) for both paths.
+
 ## Use computer-use backends
 
 1. Call `mcp_servers`, select the configured backend that fits the user's task, then `mcp_tools`. Follow pagination if returned and save the backend `session`.
