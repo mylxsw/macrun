@@ -54,14 +54,26 @@ doctor: ## Check native build tools; report optional Python and Docker availabil
 	@$(PYTHON) --version 2>/dev/null || echo 'Python 3 missing (needed for smoke tests)'
 	@$(DOCKER) info >/dev/null 2>&1 && echo 'Docker: ready' || echo 'Docker unavailable (needed for build-server/server-image/cross-smoke)'
 
-build: ## Build the current OS binary (release by default; PROFILE=debug supported)
+build: ## Build the current OS binary (release by default; PROFILE=debug supports BuildBerth)
+ifeq ($(PROFILE):$(TARGET_DIR):$(DIST_DIR):$(origin CARGO):$(origin CARGO_FLAGS),debug:target:dist:file:file)
+ifneq ($(MACRUN_BUILDBERTH),0)
+	@./scripts/build-debug-berth.sh
+else
+build: build-native
+endif
+else
+build: build-native
+endif
+
+.PHONY: build-native
+build-native:
 	$(CARGO) build --locked $(CARGO_FLAGS)
 	@mkdir -p '$(CLIENT_DIST)'
 	cp '$(CARGO_BINARY)' '$(BINARY)'
 	@printf 'Built: %s\n' '$(BINARY)'
 
 build-debug-berth: ## Build the native debug CLI with a shared BuildBerth slot
-	@./scripts/build-debug-berth.sh
+	+@$(MAKE) build PROFILE=debug
 
 build-client: build ## Build native CLI / Mac client (run on Mac for a Mac binary)
 
