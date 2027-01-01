@@ -19,6 +19,9 @@ fi
 if ! changes=$(git --no-optional-locks status --porcelain --untracked-files=normal); then
     native 'Git status is unavailable.'
 fi
+if [ "$(git config --bool core.sparseCheckout)" = true ]; then
+    native 'Sparse checkouts require a native build.'
+fi
 if printf '%s\n' "$changes" | LC_ALL=C grep -qE '^(\?\?|DD|AU|UD|UA|DU|AA|UU) '; then
     native 'Untracked files or unresolved conflicts detected.'
 fi

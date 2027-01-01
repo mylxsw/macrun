@@ -55,7 +55,7 @@ doctor: ## Check native build tools; report optional Python and Docker availabil
 	@$(DOCKER) info >/dev/null 2>&1 && echo 'Docker: ready' || echo 'Docker unavailable (needed for build-server/server-image/cross-smoke)'
 
 build: ## Build the current OS binary (release by default; PROFILE=debug supports BuildBerth)
-ifeq ($(PROFILE):$(TARGET_DIR):$(DIST_DIR),debug:target:dist)
+ifeq ($(PROFILE):$(TARGET_DIR):$(DIST_DIR):$(origin CARGO):$(origin CARGO_FLAGS),debug:target:dist:file:file)
 ifneq ($(MACRUN_BUILDBERTH),0)
 	@./scripts/build-debug-berth.sh
 else
