@@ -25,6 +25,10 @@ fi
 if printf '%s\n' "$changes" | LC_ALL=C grep -qE '^(\?\?|DD|AU|UD|UA|DU|AA|UU) '; then
     native 'Untracked files or unresolved conflicts detected.'
 fi
+if ! indexed=$(LC_ALL=C git ls-files -v) ||
+   printf '%s\n' "$indexed" | LC_ALL=C grep -qE '^[a-zS] '; then
+    native 'Git index hides local changes or cannot be inspected.'
+fi
 if ! help=$(buildberth run --help 2>&1) ||
    ! printf '%s\n' "$help" | grep -qE '^[[:blank:]]+-{1,2}worktree([[:blank:]]|$)'; then
     native 'BuildBerth does not support worktree snapshots.'
