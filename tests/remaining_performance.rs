@@ -277,23 +277,45 @@ async fn tcp_tls_multiplexes_streams_and_rejects_wrong_certificate() {
 #[tokio::test]
 async fn snapshot_command_uses_committed_input_and_keeps_source_unchanged() {
     let d = tempfile::tempdir().unwrap();
-    let source = d.path().join("source");
-    let root = d.path().join("root");
-    let data = d.path().join("worker");
+    assert_snapshot_command(d.path()).await;
+}
+
+#[tokio::test]
+async fn snapshot_command_accepts_symlinked_workspace_path() {
+    let d = tempfile::tempdir().unwrap();
+    let actual = d.path().join("actual");
+    fs::create_dir(&actual).unwrap();
+    let alias = d.path().join("alias");
+    std::os::unix::fs::symlink(fs::canonicalize(&actual).unwrap(), &alias).unwrap();
+    assert_snapshot_command(&alias).await;
+}
+
+#[tokio::test]
+async fn snapshot_command_accepts_parent_component_in_workspace_path() {
+    let d = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(d.path()).unwrap();
+    fs::create_dir(base.join("hop")).unwrap();
+    assert_snapshot_command(&base.join("hop/..")).await;
+}
+
+async fn assert_snapshot_command(base: &std::path::Path) {
+    let source = base.join("source");
+    let root = base.join("root");
+    let data = base.join("worker");
     fs::create_dir(&source).unwrap();
     fs::write(source.join("input"), "committed").unwrap();
     let manifest = sync::scan(&source, &[]).unwrap();
-    let state = data.join("mirrors").join(
-        blake3::hash(root.to_string_lossy().as_bytes())
-            .to_hex()
-            .as_str(),
-    );
-    let r = sync::Receiver::prepare(&root, &state, manifest.clone()).unwrap();
-    let temp = root.join("temporary");
+    let e = Engine::open(data, WorkerConfig::default()).unwrap();
+    // Sync writes through the resolved root. Snapshot requests use the spelling
+    // passed by the caller and must find the same committed manifest.
+    let sync_root = workspace::resolve(&root).unwrap();
+    let state = e.sync_state(&sync_root).unwrap();
+    assert_eq!(e.sync_state(&root).unwrap(), state);
+    let r = sync::Receiver::prepare(&sync_root, &state, manifest.clone()).unwrap();
+    let temp = sync_root.join("temporary");
     fs::copy(source.join("input"), &temp).unwrap();
     r.install("input", &temp).unwrap();
     r.commit(&manifest).unwrap();
-    let e = Engine::open(data, WorkerConfig::default()).unwrap();
     let task=e.handle("exec.start",json!({"command":"cat input; echo output > input","cwd":root,"snapshot":true,"generation":workspace::generation(&root).unwrap(),"request_id":id()})).await.unwrap()["task_id"].clone();
     let result = done(&e, &task).await;
     assert_eq!(result["status"], "succeeded", "{result}");
