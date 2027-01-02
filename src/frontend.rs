@@ -42,7 +42,10 @@ pub async fn request_for(
     let expects_worker = kind == "sync"
         && (args.get("workspace_root").is_some() || args["keep_workspace"] == true)
         || kind == "exec.start" && args["keep_workspace"] == true;
-    if expects_worker || kind == "work.scratch.create" && args["keep"] == true {
+    if expects_worker
+        || matches!(kind, "work.scratch.create" | "work.scratch.create_owned")
+            && args["keep"] == true
+    {
         require_workspace_capability(
             socket,
             workspace,
@@ -143,10 +146,20 @@ pub fn tools() -> Vec<Value> {
             report["annotations"] = json!({"readOnlyHint":true});
             report
         },
+        {
+            let mut clean = tool(
+                "storage_clean",
+                "Preview trashing one scratch workspace created with workspace_scratch in this MCP connection. Supply the preview's confirm value after approval to move it into recoverable trash. Use the path returned by workspace_scratch.",
+                json!({"host":{"type":"string","enum":["worker","server"]},"path":string,"confirm":{"type":"string","description":"Omit for a dry run. After approval, pass the confirm value from the preview."}}),
+                &["host", "path"],
+            );
+            clean["annotations"] = json!({"destructiveHint":true});
+            clean
+        },
         tool(
             "exec_start",
             "Start a worker-owned shell command. Optional wait_ms (up to 1000) returns a completed result when ready. Save task_id; poll task_get. Reuse the same UUID request_id after uncertain delivery, never a new ID. No implicit synchronization.",
-            json!({"command":string,"cwd":{"type":"string","description":"Worker directory. Relative paths start at the worker’s work directory. If omitted, use workspace_root or allocate a managed workspace. For project commands, use the workspace_root returned by sync."},"env":{"type":"object","additionalProperties":{"type":"string"}},"timeout_seconds":{"type":"integer","minimum":1},"request_id":string,"wait_ms":{"type":"integer","minimum":0,"maximum":1000},"workspace_root":string,"generation":string,"snapshot":{"type":"boolean"},"keep_workspace":{"type":"boolean","description":"Keep a new automatic workspace until explicitly removed. Declared outputs also retain it."},"outputs":{"type":"array","items":{"type":"string"},"maxItems":32}}),
+            json!({"command":string,"cwd":{"type":"string","description":"Worker directory. Relative paths start at the worker’s work directory. If omitted, use workspace_root or allocate a managed workspace. For project commands, use the workspace_root returned by sync."},"env":{"type":"object","additionalProperties":{"type":"string"}},"timeout_seconds":{"type":"integer","minimum":1},"request_id":string,"wait_ms":{"type":"integer","minimum":0,"maximum":1000},"workspace_root":string,"generation":string,"snapshot":{"type":"boolean"},"keep_workspace":{"type":"boolean","description":"Retain a new automatic workspace under the keep expiry policy. Declared outputs also retain it. Collect needed artifacts before expiry."},"outputs":{"type":"array","items":{"type":"string"},"maxItems":32}}),
             &["command", "request_id"],
         ),
         tool(
@@ -223,8 +236,8 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "workspace_scratch",
-            "Create, list, or remove temporary workspaces on the selected worker or server host. Keep a workspace until its outputs have been collected by passing keep on creation.",
-            json!({"host":{"type":"string","enum":["worker","server"]},"action":{"type":"string","enum":["create","list","remove"]},"path":string,"name":string,"keep":{"type":"boolean"}}),
+            "Create or list temporary workspaces on the selected worker or server. Collect outputs before keep expires. Use storage_clean to preview and confirm removal of a workspace created in this connection.",
+            json!({"host":{"type":"string","enum":["worker","server"]},"action":{"type":"string","enum":["create","list"]},"name":string,"keep":{"type":"boolean"}}),
             &["host", "action"],
         ),
         tool(
@@ -235,7 +248,19 @@ pub fn tools() -> Vec<Value> {
         ),
     ];
     for tool in &mut tools {
-        tool["inputSchema"]["properties"]["client_id"] = json!({"type":"string","description":"Target client_id from device_status. Required when multiple clients are connected; never broadcast."});
+        let description = match tool["name"].as_str() {
+            Some("storage_report") => {
+                "Target a worker by client_id from device_status. Without a target, read the server and connected workers."
+            }
+            Some("workspace_scratch" | "storage_clean") => {
+                "Target client_id from device_status. Required for worker scratch when multiple clients are connected. Omit for server scratch."
+            }
+            _ => {
+                "Target client_id from device_status. Required when multiple clients are connected; never broadcast."
+            }
+        };
+        tool["inputSchema"]["properties"]["client_id"] =
+            json!({"type":"string","description":description});
     }
     tools
 }
@@ -360,6 +385,7 @@ pub async fn mcp_for(socket: PathBuf, workspace: PathBuf, client: Option<String>
     let mut closed = false;
     let mut pending = tokio::task::JoinSet::new();
     let cache = SharedCache::default();
+    let scratch_owner = uuid::Uuid::new_v4();
     loop {
         let response = tokio::select! {
             line=input.next_line(),if !closed && pending.len()<16=>{
@@ -369,7 +395,7 @@ pub async fn mcp_for(socket: PathBuf, workspace: PathBuf, client: Option<String>
                         let ready=initialized;
                         if v["method"]=="initialize" {initialized=true;}
                         let (s,w,c,cache)=(socket.clone(),workspace.clone(),client.clone(),cache.clone());
-                        pending.spawn(async move {rpc_response(s,w,c,v,ready,cache).await});
+                        pending.spawn(async move {rpc_response(s,w,c,v,ready,cache,scratch_owner).await});
                         continue;
                     },
                     Ok(_)=>continue,
@@ -386,6 +412,36 @@ pub async fn mcp_for(socket: PathBuf, workspace: PathBuf, client: Option<String>
     }
     Ok(())
 }
+
+fn validate_scratch_input(name: &str, args: &Value, spec: &Value) -> Result<(), &'static str> {
+    if name == "workspace_scratch" && args["action"] == "remove" {
+        return Err("use storage_clean to preview and confirm scratch removal");
+    }
+    if !matches!(args["host"].as_str(), Some("worker" | "server"))
+        || args
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|key| spec["inputSchema"]["properties"].get(key).is_none())
+    {
+        return Err("invalid scratch host or arguments");
+    }
+    if args["host"] == "server" && args.get("client_id").is_some() {
+        return Err("client_id requires host worker");
+    }
+    match name {
+        "workspace_scratch" if !matches!(args["action"].as_str(), Some("create" | "list")) => {
+            Err("scratch action must be create or list")
+        }
+        "storage_clean"
+            if !args["path"].is_string() || args.get("confirm").is_some_and(|v| !v.is_string()) =>
+        {
+            Err("scratch path and confirmation must be strings")
+        }
+        _ => Ok(()),
+    }
+}
+
 async fn rpc_response(
     socket: PathBuf,
     workspace: PathBuf,
@@ -393,6 +449,7 @@ async fn rpc_response(
     v: Value,
     initialized: bool,
     cache: SharedCache,
+    scratch_owner: uuid::Uuid,
 ) -> Value {
     let ident = &v["id"];
     let method = v["method"].as_str().unwrap_or("");
@@ -417,30 +474,36 @@ async fn rpc_response(
                 if !valid {
                     Err((-32602, "missing required arguments".into()))
                 } else {
-                    if name == "storage_report"
-                        && args
-                            .get("client_id")
-                            .is_some_and(|value| !value.is_string())
+                    if matches!(
+                        name,
+                        "storage_report" | "storage_clean" | "workspace_scratch"
+                    ) && args
+                        .get("client_id")
+                        .is_some_and(|value| !value.is_string())
                     {
                         return json!({"jsonrpc":"2.0","id":ident,"error":{"code":-32602,"message":"client_id must be a string"}});
                     }
-                    if name == "workspace_scratch"
-                        && (!matches!(args["host"].as_str(), Some("worker" | "server"))
-                            || !matches!(
-                                args["action"].as_str(),
-                                Some("create" | "list" | "remove")
-                            ))
-                    {
-                        return json!({"jsonrpc":"2.0","id":ident,"error":{"code":-32602,"message":"invalid workspace scratch host or action"}});
+                    let scratch = matches!(name, "workspace_scratch" | "storage_clean");
+                    if scratch && let Err(message) = validate_scratch_input(name, &args, &spec) {
+                        return json!({"jsonrpc":"2.0","id":ident,"error":{"code":-32602,"message":message}});
                     }
+                    let server_scratch = scratch && args["host"] == "server";
                     let mut kind = match name {
                         "device_status" => "status".into(),
                         "sync_start" => "sync".into(),
-                        "workspace_scratch" if args["host"] == "server" => {
-                            format!("work.scratch.{}", args["action"].as_str().unwrap())
-                        }
                         "workspace_scratch" => {
-                            format!("workspace.scratch.{}", args["action"].as_str().unwrap())
+                            let prefix = if server_scratch { "work" } else { "workspace" };
+                            let operation = if args["action"] == "create" {
+                                args["scratch_owner"] = json!(scratch_owner);
+                                "create_owned"
+                            } else {
+                                "list"
+                            };
+                            format!("{prefix}.scratch.{operation}")
+                        }
+                        "storage_clean" => {
+                            args["scratch_owner"] = json!(scratch_owner);
+                            crate::storage::lifecycle::AGENT_CLEAN.into()
                         }
                         "task_get" if args["wait_ms"].as_u64().unwrap_or(0) > 0 => {
                             "task.wait".into()
@@ -454,10 +517,11 @@ async fn rpc_response(
                     if kind == "sync" {
                         args["detach"] = json!(true);
                     }
-                    let target = args["client_id"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .or_else(|| client.clone());
+                    let target = if server_scratch {
+                        None
+                    } else {
+                        args["client_id"].as_str().map(str::to_owned).or(client)
+                    };
                     let enhanced = matches!(
                         kind.as_str(),
                         "task.get" | "task.wait" | "exec.start" | "mcp.call" | "desktop.sequence"
@@ -470,7 +534,7 @@ async fn rpc_response(
                         kind = "task.get".into();
                         args.as_object_mut().unwrap().remove("wait_ms");
                     }
-                    match request_for(&socket, &root, &kind, args, client.as_deref()).await {
+                    match request_for(&socket, &root, &kind, args, target.as_deref()).await {
                         Ok(mut value) => {
                             match hydrate(&mut value, &socket, &root, target.as_deref(), &cache)
                                 .await

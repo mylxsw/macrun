@@ -405,6 +405,49 @@ fn scratch_fixture(work: &Path, name: &str, days: u64) -> PathBuf {
 }
 
 #[test]
+fn agent_cleanup_requires_the_owning_worker_profile_even_with_the_same_mcp_owner() {
+    let (_temp, path) = fixture();
+    let work = path.join("work");
+    stdfs::create_dir(&work).unwrap();
+    let mut root = root(&work, Role::WorkerWork);
+    root.register_namespace("first-namespace".into(), "first");
+    let inventory = Inventory::new(path, vec![root], "test").unwrap();
+    let scratch = crate::server_work::Scratch::worker(&work, "first-namespace");
+    let owner = uuid::Uuid::new_v4();
+    let creation = scratch
+        .operate(
+            "create_owned",
+            &json!({"scratch_owner":owner,"keep":true}),
+            &[],
+        )
+        .unwrap();
+    let payload = Path::new(creation["path"].as_str().unwrap());
+    let args = json!({"path":payload,"scratch_owner":owner});
+    let call = |profile, args| {
+        inventory.lifecycle(
+            lifecycle::AGENT_CLEAN,
+            args,
+            lifecycle::Caller {
+                profile: Some(profile),
+                actor: profile,
+            },
+            &[],
+        )
+    };
+    let preview = call("first", args).unwrap();
+    assert_eq!(preview["dry_run"], true);
+    let confirmed = json!({"path":payload,"scratch_owner":owner,"confirm":preview["confirm"]});
+    let refused = call("second", confirmed.clone()).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "scratch belongs to another worker profile"
+    );
+    assert!(payload.is_dir());
+    assert_eq!(call("first", confirmed).unwrap()["dry_run"], false);
+    assert!(!payload.exists());
+}
+
+#[test]
 fn lifecycle_revalidates_expiry_and_locks_and_restores_without_clobbering() {
     let (_temp, root_path) = fixture();
     let work = root_path.join("work");

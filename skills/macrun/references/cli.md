@@ -26,8 +26,45 @@ macrun scratch --worker --remove "$WORK"
 macrun scratch --remove "$(dirname "$REPORT")"
 ```
 
-One-shot sync without `remote_root` creates a workspace and returns its `workspace_root`. `sync --watch` needs a fixed destination. A standalone `exec` returns `managed_workspace.path`; add `--output` or `--keep-workspace` so it waits for collection. A one-off `macrun scratch --run 'COMMAND'` runs in fresh server scratch and releases it on success. When shell snippets need a temporary file, pass `mktemp "$TMPDIR/probe.XXXXXXXX"` so the file stays in the private scratch tree. Failures print the retained path. Run `scratch --list` and `scratch --worker --list` to inspect either host. Unheld folders expire after 24 idle hours.
+Use `macrun scratch` for temporary work and release your workspace as soon as
+the task stops and you verify the artifacts, including after failure or
+cancellation. One-shot sync without `remote_root` returns its managed
+`workspace_root`. `sync --watch` needs a fixed destination. A standalone
+`exec` returns `managed_workspace.path`. `--output` or `--keep-workspace`
+retains a newly allocated command workspace under the keep expiry policy.
 
+`macrun scratch --run 'COMMAND'` runs in fresh server scratch and releases it
+on success unless `--keep` was set. Failures print the retained path. Use
+`mktemp "$TMPDIR/probe.XXXXXXXX"` to keep temporary files in the private
+scratch tree. Use `scratch --list` and `scratch --worker --list` to inspect
+either host. Unheld folders normally expire after 24 idle hours. By default,
+held folders become pending after seven idle days and move to trash after
+fourteen. Retrieve important artifacts before expiry.
+
+## Storage
+
+```bash
+macrun storage report --limit 0
+macrun --client WORKER_ID storage report --root /absolute/root --offset 0 --limit 50
+macrun storage scan
+macrun storage clean /absolute/entry/path
+macrun storage clean /absolute/entry/path --confirm PREVIEW_VALUE
+macrun storage trash
+macrun storage restore TRASH_ID
+macrun storage audit --limit 25
+```
+
+`report` reads the latest index and `scan` queues a refresh. Lifecycle
+commands default to the server. For a worker, pass `--client WORKER_ID`
+before `storage`. Use an absolute path from the report. A worker scratch
+entry in the report is the marker directory one level above `work`. Use the
+preview's `confirm` for an eligible entry after explicit approval.
+
+For cleanup through MCP, create scratch with `workspace_scratch` and use the
+same connection, host, path and worker target in `storage_clean`. Omit
+`confirm` for a dry run. After approval, pass the returned `confirm` to
+move that workspace into recoverable trash. CLI-created and automatically
+allocated workspaces follow the CLI and retention workflow.
 
 ## Commands, files and backend discovery
 

@@ -1341,12 +1341,26 @@ fn select_client(state: &State, target: Option<&str>) -> Outcome<String> {
 }
 
 async fn storage_lifecycle(
-    request: Request,
+    mut request: Request,
     state: &Shared,
     inventory: Arc<crate::storage::Inventory>,
-    target: Option<String>,
+    mut target: Option<String>,
 ) -> Result<Reply> {
-    use crate::storage::lifecycle::{CAPABILITY, Caller};
+    use crate::storage::lifecycle::{AGENT_CLEAN, CAPABILITY, Caller};
+    if request.kind == AGENT_CLEAN {
+        let host = request
+            .args
+            .as_object_mut()
+            .and_then(|args| args.remove("host"));
+        match host.as_ref().and_then(Value::as_str) {
+            Some("server") => anyhow::ensure!(target.is_none(), "client_id requires host worker"),
+            Some("worker") => {
+                let state = state.lock().await;
+                target = Some(select_client(&state, target.as_deref())?);
+            }
+            _ => anyhow::bail!("select server or worker scratch host"),
+        }
+    }
     match target {
         None => {
             let value = wire::blocking(move || {

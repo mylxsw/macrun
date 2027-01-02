@@ -23,6 +23,8 @@ Read [references/cli.md](references/cli.md) only when using the CLI, diagnosing 
 | Need | MCP tool / approach |
 | --- | --- |
 | Check worker | `device_status` |
+| Inspect indexed storage | `storage_report` |
+| Create and release temporary workspaces | `workspace_scratch`, then `storage_clean` |
 | Synchronize source once | `sync_start`, then `sync_get` |
 | Start a remote shell command | `exec_start`, then `task_get` |
 | Inspect/cancel a task | `task_get`, `task_cancel` |
@@ -41,9 +43,28 @@ Use the live tool schema as the authority for arguments; agent hosts may prefix 
 
 The worker uses `~/macrun-work` by default. One-shot sync without a configured `remote_root` returns an isolated `workspace_root`. Pass that and its `generation` to `exec_start`. Standalone commands with no `cwd` or `workspace_root` have their own `managed_workspace.path`. Use relative output paths or `$MACRUN_WORKSPACE` in commands. Use explicit locations for persistent projects and shared caches.
 
-For a sequence of uploads, sync and builds, create a Worker folder first with `workspace_scratch` (host `worker`, action `create`, `keep: true`) or `macrun scratch --worker --keep`. Pass that path to `sync_start.workspace_root` and to the build. Declared `outputs` or `keep_workspace: true` holds an automatic command workspace. Collect results before removing held folders. Unheld workspaces expire after 24 idle hours.
+Use managed scratch for all temporary work. For a sequence of uploads, sync
+and builds, create a Worker folder first with `workspace_scratch` (host
+`worker`, action `create`, `keep: true`) or `macrun scratch --worker --keep`.
+Use the returned path for uploads, `sync_start.workspace_root` and the build.
+Take delivery of important artifacts and verify them before expiry, then
+release your workspace immediately. Apply the same rule after failure or
+cancellation, once the task has stopped and diagnostic artifacts are collected.
+Unheld scratch normally expires after 24 idle hours. Retained scratch
+(`keep`, `keep_workspace` or a new command workspace with declared
+`outputs`) is marked pending after seven idle days and enters trash after
+fourteen by default.
 
 On the server host, use `macrun scratch --run 'COMMAND'` for extraction, reviews and local builds, including when launching over SSH. It sets the working directory and `MACRUN_WORKSPACE` and isolates the process home and temporary paths inside scratch. For a temporary file use `mktemp "$TMPDIR/probe.XXXXXXXX"`, which selects the private directory on macOS and Linux. Use `--keep` to retain the new folder or `--in PATH` to operate in a previously created one. `macrun download --keep REMOTE` prints a held server-host file path. Use the matching scratch removal command on each host after verifying the artifact. See [the CLI reference](references/cli.md).
+
+Use `storage_report` or `macrun storage report` to check indexed usage. Use
+`storage_clean` in the same MCP connection with the `path` returned by
+`workspace_scratch` and the `host` passed when creating it. First omit
+`confirm` to preview. After explicit approval,
+repeat with the preview's `confirm` value to move the workspace to recoverable
+trash. Worker targets must match the original `client_id` when multiple
+workers are online. Use `macrun storage clean PATH` to preview eligible
+inventory entries through the operator CLI. See [storage commands](references/cli.md#storage).
 
 For SwiftPM commands on macOS, use `swift build --disable-sandbox --cache-path .build/macrun-cache --config-path .build/macrun-config --security-path .build/macrun-security` or the equivalent `swift test` command. macOS already applies Macrun's write restrictions to these processes.
 
