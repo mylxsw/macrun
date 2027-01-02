@@ -266,6 +266,11 @@ macrun storage policy
 `storage.scan`。MCP 的只读 `storage_report` 支持 `client_id`、`root`、
 `offset` 和 `limit`。
 
+Desktop 多机汇总自动读取已配对服务器，可下钻查看索引条目、请求重新盘点。
+清理等操作仅限本机。即使 Desktop 未打开，服务器也会保留
+[近 30 天的占用趋势](docs/operations.md#storage-history)。
+远程读取需升级服务器和 Desktop 自带的 worker，其他 worker 升级后可提供可回收量估算。
+
 worker 的 TOML 和 `macrun serve --config` 指定的 server TOML 都支持可选
 配置。路径以扫描机器为准，使用绝对路径或 `~/`：
 

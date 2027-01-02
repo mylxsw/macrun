@@ -11,7 +11,6 @@ import {
   count,
   date,
   indexAge,
-  physicalUsage,
   Feedback,
   UsageText,
   useResource,
@@ -35,6 +34,8 @@ import {
   type Totals,
 } from "./storageModel";
 import "./storage.css";
+import { FleetList, useFleet } from "./storageFleet";
+import type { ServerView } from "./format";
 
 const request: StorageCall = (action, args = {}, serverSocket) =>
   invoke("storage_request", { action, args, serverSocket });
@@ -50,23 +51,25 @@ const tabs = {
 };
 
 type StoragePageProps = {
+  servers?: ServerView[];
   onSettings: () => void;
   call?: StorageCall;
   summarize?: (socket?: string, clientId?: string) => Promise<Totals>;
 };
 export function StoragePage({
+  servers = [],
   onSettings,
   call = request,
   summarize = measure,
 }: StoragePageProps) {
   useLanguage();
   const [tab, setTab] = useState<Tab>("overview");
-  const [serverSocket, setServerSocket] = useState(
+  const [serverSocket, setServerSocket] = useState("");
+  const [socketInput, setSocketInput] = useState(
     () => localStorage.getItem("macrun.storage.serverSocket") ?? "",
   );
-  const [socketInput, setSocketInput] = useState(serverSocket);
   const [remote, setRemote] = useState(false);
-  const socket = remote ? serverSocket || undefined : undefined;
+  const socket = remote ? serverSocket || "paired" : undefined;
   const [report, setReport] = useState<Resource<Report> & { source?: string }>(
     {},
   );
@@ -91,10 +94,17 @@ export function StoragePage({
   const [preparing, setPreparing] = useState(false);
   const pending = useRef(false);
   const data = report.source === socket ? report.value : undefined;
-  const machines = data?.machines ?? [];
+  const fleet = useFleet(
+    servers,
+    tab === "overview" ? socket : undefined,
+    call,
+    revision,
+  );
+  const machines = remote ? fleet.machines : (data?.machines ?? []);
   const machine =
-    machines.find((candidate) => machineKey(candidate) === machineId) ??
-    (!socket ? machines[0] : undefined);
+    machines.find(
+      (candidate) => !candidate.stale && machineKey(candidate) === machineId,
+    ) ?? (!socket ? machines[0] : undefined);
   const root = machine?.roots.find((candidate) => candidate.path === rootPath);
   const policy = useResource(
     tab === "policy" || tab === "trash" || (tab === "overview" && !socket)
@@ -105,7 +115,7 @@ export function StoragePage({
   const busy = preparing || !!confirmation || scanBusy;
 
   useEffect(() => {
-    if (tab !== "overview") return;
+    if (tab !== "overview" || socket) return;
     let canceled = false;
     let timer: ReturnType<typeof setTimeout>;
     const update = async () => {
@@ -163,7 +173,7 @@ export function StoragePage({
     {},
   );
   useEffect(() => {
-    if (tab !== "overview") return;
+    if (tab !== "overview" || socket) return;
     let canceled = false;
     const selected: [string, string | null, number | null][] =
       JSON.parse(selections);
@@ -212,15 +222,29 @@ export function StoragePage({
       retries.forEach(clearTimeout);
     };
   }, [selections, socket, tab, summarize, revision]);
-  const totalsFor = (item: Machine) =>
-    summaries[
-      JSON.stringify([
-        socket,
-        machineKey(item),
-        item.index.indexed_at,
-        revision,
-      ])
-    ] ?? {};
+  const totalsFor = (item: Machine): Resource<Totals> =>
+    socket
+      ? item.summary && item.index.indexed_at != null
+        ? {
+            value: {
+              ...item.summary,
+              indexed_at: item.index.indexed_at,
+              roots: Object.fromEntries(
+                item.roots
+                  .filter((root) => root.recoverable)
+                  .map((root) => [root.path, root.recoverable!]),
+              ),
+            },
+          }
+        : { error: tr("旧版不支持可回收量") }
+      : (summaries[
+          JSON.stringify([
+            socket,
+            machineKey(item),
+            item.index.indexed_at,
+            revision,
+          ])
+        ] ?? {});
 
   const retryTotals = () => setRevision((value) => value + 1);
   const selectRoot = (
@@ -353,7 +377,7 @@ export function StoragePage({
           <button
             disabled={
               busy ||
-              (remote && !socket) ||
+              (remote && !machines.some((m) => !m.stale)) ||
               !!data?.machines.some(
                 (item) => item.scan.running || item.scan_requested,
               )
@@ -363,7 +387,34 @@ export function StoragePage({
               setNotice(null);
               setScanBusy(true);
               try {
-                await call("storage.scan", { limit: 0 }, socket);
+                if (remote) {
+                  const sources = machine
+                    ? [machine.source!]
+                    : fleet.groups
+                        .filter((g) => g.source.online && !g.group?.issue)
+                        .map((g) => g.source.socket);
+                  const results = await Promise.allSettled(
+                    sources.map((source) =>
+                      call<Report>(
+                        "storage.scan",
+                        {
+                          limit: 0,
+                          ...(machine?.client_id
+                            ? { client_id: machine.client_id }
+                            : {}),
+                        },
+                        source,
+                      ),
+                    ),
+                  );
+                  if (
+                    !results.length ||
+                    results.some(
+                      (r) => r.status === "rejected" || r.value.errors.length,
+                    )
+                  )
+                    throw tr("部分机器未能重新盘点");
+                } else await call("storage.scan", { limit: 0 });
                 setNotice({ label: tr("已请求重新扫描") });
                 setRevision((value) => value + 1);
               } catch (failure) {
@@ -430,39 +481,60 @@ export function StoragePage({
             )}
           </div>
           {remote && (
-            <form
-              className="storage-socket"
-              onSubmit={(event) => {
-                event.preventDefault();
-                const path = socketInput.trim();
-                if (!path.startsWith("/")) {
-                  setError(tr("请输入 server 控制套接字的绝对路径"));
-                  return;
-                }
-                localStorage.setItem("macrun.storage.serverSocket", path);
-                setServerSocket(path);
-                changeSource(true);
-                setRevision((value) => value + 1);
-              }}
-            >
-              <label>
-                {tr("Server 控制套接字")}{" "}
-                <input
-                  value={socketInput}
-                  placeholder="/path/to/server.sock"
-                  onChange={(event) => setSocketInput(event.target.value)}
-                  required
-                />
-              </label>
-              <button disabled={busy}>{tr("载入报告")}</button>
-              <small>
-                {tr(
-                  "从本机可访问的 server 控制套接字读取服务器和已连接执行器的报告。",
-                )}
-              </small>
-            </form>
+            <>
+              <p className="storage-muted">
+                {tr("远程机器仅供查看，请在该机器上清理")}
+              </p>
+              <details className="storage-advanced">
+                <summary>
+                  {serverSocket ? tr("高级 · 正在使用控制套接字") : tr("高级")}
+                </summary>
+                <form
+                  className="storage-socket"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    const path = socketInput.trim();
+                    if (!path.startsWith("/")) {
+                      setError(tr("请输入 server 控制套接字的绝对路径"));
+                      return;
+                    }
+                    localStorage.setItem("macrun.storage.serverSocket", path);
+                    setServerSocket(path);
+                    changeSource(true);
+                    setRevision((value) => value + 1);
+                  }}
+                >
+                  <label>
+                    {tr("Server 控制套接字")}{" "}
+                    <input
+                      value={socketInput}
+                      placeholder="/path/to/server.sock"
+                      onChange={(event) => setSocketInput(event.target.value)}
+                      required
+                    />
+                  </label>
+                  <button disabled={busy}>{tr("载入报告")}</button>
+                  {serverSocket && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setServerSocket("");
+                        changeSource(true);
+                      }}
+                    >
+                      {tr("使用已配对服务器")}
+                    </button>
+                  )}
+                  <small>
+                    {tr(
+                      "从本机可访问的 server 控制套接字读取服务器和已连接执行器的报告。",
+                    )}
+                  </small>
+                </form>
+              </details>
+            </>
           )}
-          {report.source === socket && report.error && (!remote || socket) ? (
+          {!remote && report.source === socket && report.error ? (
             <Feedback error>
               {report.error}{" "}
               <button onClick={() => setRevision((value) => value + 1)}>
@@ -470,75 +542,25 @@ export function StoragePage({
               </button>
             </Feedback>
           ) : (
-            (!remote || socket) &&
-            !data && <Feedback>{tr("正在读取存储报告…")}</Feedback>
+            !remote && !data && <Feedback>{tr("正在读取存储报告…")}</Feedback>
           )}
           {data?.errors.map((item) => (
             <Feedback key={item.client_id} error>
               {item.client_id} · {item.code}
             </Feedback>
           ))}
-          {remote && socket && data && !machines.length && (
-            <Feedback>{tr("没有可用的机器报告")}</Feedback>
-          )}
           {!remote && data && !machine && (
             <Feedback>{tr("没有可用的机器报告")}</Feedback>
           )}
-          {remote && socket && machines.length > 0 && !machine && (
-            <div className="storage-ledger">
-              <div className="storage-ledger-head">
-                <span>{tr("机器")}</span>
-                <span>{tr("物理占用")}</span>
-              </div>
-              {machines.map((item) => {
-                const totals = totalsFor(item);
-                const usage = machinePhysicalUsage(item);
-                return (
-                  <div key={machineKey(item)}>
-                    <button
-                      className="storage-row storage-jump"
-                      onClick={() => {
-                        setMachineId(machineKey(item));
-                        setRootPath("");
-                        setGroup("");
-                      }}
-                    >
-                      <span>
-                        <b>{item.name}</b>
-                        <small>
-                          {item.role === "server" ? tr("服务器") : tr("执行器")}{" "}
-                          {item.client_id ?? ""}
-                        </small>
-                        <small>
-                          {totals.value
-                            ? tr("{0} 可回收", bytes(totals.value.recoverable))
-                            : item.index.indexed_at == null
-                              ? tr("等待首次索引完成")
-                              : totals.error
-                                ? tr("暂时无法计算")
-                                : tr("正在计算…")}
-                        </small>
-                        {item.index.indexed_at != null && !usage.complete && (
-                          <small>{tr("部分目录或条目未计入统计。")}</small>
-                        )}
-                      </span>
-                      <strong>
-                        {item.index.indexed_at == null
-                          ? tr("未统计")
-                          : physicalUsage(usage.bytes, usage.complete)}
-                      </strong>
-                      <ChevronRight size={15} aria-hidden />
-                    </button>
-                    {totals.error && (
-                      <Feedback error>
-                        {totals.error}{" "}
-                        <button onClick={retryTotals}>{tr("重试")}</button>
-                      </Feedback>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+          {remote && !machine && (
+            <FleetList
+              fleet={fleet}
+              select={(item) => {
+                setMachineId(machineKey(item));
+                setRootPath("");
+                setGroup("");
+              }}
+            />
           )}
           {machine && (
             <>
@@ -675,6 +697,10 @@ export function StoragePage({
                     key={JSON.stringify([socket, machineKey(machine)])}
                     id={JSON.stringify([socket, machineKey(machine)])}
                     totals={totalsFor(machine).value}
+                    remote={remote}
+                    incomplete={!machinePhysicalUsage(machine).complete}
+                    points={machine.trend}
+                    failed={machine.trend_error}
                   />
                 </>
               ) : (
@@ -682,7 +708,7 @@ export function StoragePage({
                   key={JSON.stringify([socket, machineKey(machine), root.path])}
                   machine={machine}
                   root={root}
-                  socket={socket}
+                  socket={machine.source ?? socket}
                   call={call}
                   group={group}
                   setGroup={setGroup}

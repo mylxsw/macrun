@@ -266,6 +266,12 @@ Use `--client` for one worker or `--local` for the worker control socket. The
 wire operations are `storage.report` and `storage.scan`. MCP exposes
 `storage_report` with optional `client_id`, `root`, `offset`, and `limit`.
 
+Desktop's multi-machine view uses paired connections automatically. It can
+read indexed details and request a rescan. Cleanup stays on the local machine.
+The server keeps a [30-day usage history](docs/operations.md#storage-history)
+even while Desktop is closed. Upgrade the server and Desktop's worker together
+for remote reads. Use matching workers for reclaimable estimates.
+
 The worker TOML and the server TOML passed to `macrun serve --config` accept
 an optional table. Paths are absolute or start with `~/` on the scanning host.
 

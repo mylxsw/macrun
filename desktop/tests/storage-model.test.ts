@@ -1,6 +1,8 @@
 import { expect, test, vi } from "vitest";
 import {
   automaticTrashDays,
+  trendDays,
+  machineKey,
   entryActions,
   isPressure,
   isRecoverable,
@@ -310,4 +312,31 @@ test("machine usage reflects whether its root reports have counted all entries",
   expect(
     machinePhysicalUsage({ ...empty, index: { indexed_at: null } }),
   ).toEqual({ bytes: 0, complete: false });
+});
+
+test("UTC trends keep only the latest observation per date and leave gaps", () => {
+  const day = 86_400_000;
+  const { days, byDay, malformed } = trendDays(
+    [
+      { indexed_at: day * 10, used: 1 },
+      { indexed_at: day * 11, used: 2, incomplete: true },
+      { indexed_at: day * 40 + 1, used: 4 },
+      { indexed_at: day * 40, used: 3 },
+    ],
+    day * 40 + 5,
+  );
+  expect(malformed).toBe(false);
+  expect(days).toHaveLength(30);
+  expect(byDay.size).toBe(2);
+  expect(byDay.get(11)?.incomplete).toBe(true);
+  expect(byDay.get(12)).toBeUndefined();
+  expect(byDay.get(40)?.used).toBe(4);
+  expect(trendDays([{ indexed_at: 1, used: -1 }], day).malformed).toBe(true);
+});
+
+test("identical machine identifiers from different profiles have distinct detail and history keys", () => {
+  const row = { role: "worker", client_id: "same" } as Machine;
+  expect(machineKey({ ...row, source: "paired:primary" })).not.toBe(
+    machineKey({ ...row, source: "paired:secondary" }),
+  );
 });

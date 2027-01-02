@@ -1205,5 +1205,19 @@
   "移入回收站的条目将在 {0} 天后自动永久删除。": "Items moved to Trash are automatically and permanently deleted after {0} days.",
   "永久清空本机回收站": "Permanently empty Trash on this Mac",
   "此操作只清空本机回收站中的预览条目。": "Only the previewed items in Trash on this Mac will be deleted.",
-  "关闭后，此策略将停止自动回收到期条目和响应低磁盘压力。仍可手动清理。": "With automatic maintenance off, this policy stops automatically cleaning expired items and responding to low disk space. You can still clean up manually."
+  "关闭后，此策略将停止自动回收到期条目和响应低磁盘压力。仍可手动清理。": "With automatic maintenance off, this policy stops automatically cleaning expired items and responding to low disk space. You can still clean up manually.",
+  "服务器每日记录 · UTC": "Daily server samples · UTC",
+  "统计不完整": "Partial measurement",
+  "已记录 {0} 天": "Days recorded: {0}",
+  "带标记的日期统计不完整": "* Partial measurements",
+  "趋势读取失败": "Could not read storage history",
+  "远程机器仅供查看，请在该机器上清理": "Remote machines are read-only. Clean up storage on the machine itself.",
+  "高级 · 正在使用控制套接字": "Advanced · Using control socket",
+  "高级": "Advanced",
+  "使用已配对服务器": "Use paired servers",
+  "部分机器未能重新盘点": "Some machines could not start a new scan",
+  "旧版不支持可回收量": "Reclaimable size unavailable on this version",
+  "离线": "Offline",
+  "旧版不支持存储报告": "Storage reports require a newer version",
+  "读取失败": "Could not load report"
 }

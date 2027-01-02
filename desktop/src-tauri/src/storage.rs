@@ -87,6 +87,7 @@ fn require_main(window: &tauri::WebviewWindow) -> Result<()> {
 struct Source {
     socket: PathBuf,
     server: bool,
+    profile: Option<String>,
 }
 
 impl Source {
@@ -95,8 +96,20 @@ impl Source {
             return Ok(Self {
                 socket: local_socket.into(),
                 server: false,
+                profile: None,
             });
         };
+        if let Some(profile) = socket.to_str().and_then(|s| s.strip_prefix("paired:")) {
+            ensure!(
+                profile == "primary" || uuid::Uuid::parse_str(profile).is_ok(),
+                "invalid profile"
+            );
+            return Ok(Self {
+                socket: local_socket.into(),
+                server: true,
+                profile: Some(profile.into()),
+            });
+        }
         ensure!(
             socket.is_absolute() && std::fs::metadata(&socket)?.file_type().is_socket(),
             "server storage requires an absolute path to a Unix socket"
@@ -104,6 +117,7 @@ impl Source {
         Ok(Self {
             socket,
             server: true,
+            profile: None,
         })
     }
 
@@ -165,6 +179,19 @@ impl Source {
                 matches!(action, "storage.report" | "storage.scan"),
                 "server inventory is read-only"
             );
+            if let Some(profile) = &self.profile {
+                let mut query = args;
+                let client_id = query.as_object_mut().and_then(|q| q.remove("client_id"));
+                return local::request(
+                    &self.socket,
+                    "storage.fleet",
+                    json!({
+                        "connection_id":profile,
+                        "read":{"scan":action=="storage.scan","client_id":client_id,"query":query}
+                    }),
+                )
+                .await;
+            }
             tokio::time::timeout(
                 Duration::from_secs(8),
                 frontend::request_for(&self.socket, Path::new("/"), action, args, None),
@@ -434,6 +461,7 @@ pub async fn refresh_tray(app: &tauri::AppHandle) {
     let source = Source {
         socket: rt.socket.clone(),
         server: false,
+        profile: None,
     };
     while !rt.exiting.load(Ordering::SeqCst) {
         let (connected, generation, cached) = {
@@ -543,10 +571,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paired_storage_only_accepts_known_read_operations() {
+        let source = Source::new(Path::new("unused"), Some("paired:primary".into())).unwrap();
+        assert_eq!(source.profile.as_deref(), Some("primary"));
+        for op in [
+            "storage.clean",
+            "storage.adopt",
+            "storage.policy",
+            "storage.trash.purge",
+        ] {
+            assert_eq!(
+                source.call(op, json!({})).await.unwrap_err().to_string(),
+                "server inventory is read-only"
+            );
+        }
+        assert!(Source::new(Path::new("unused"), Some("paired:bogus".into())).is_err());
+    }
+
+    #[tokio::test]
     async fn server_socket_refuses_lifecycle_mutations_before_opening_a_connection() {
         let source = Source {
             socket: PathBuf::from("/nonexistent-test-socket"),
             server: true,
+            profile: None,
         };
         let error = source.call("storage.clean", json!({})).await.unwrap_err();
         assert_eq!(error.to_string(), "server inventory is read-only");
