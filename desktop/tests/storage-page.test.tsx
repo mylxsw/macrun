@@ -80,25 +80,14 @@ function report(entries = [entry, locked]) {
   return {
     overview: { machines: [{ ...machine, roots: [fixture] }], errors: [] },
     page: (offset: number) => ({
-      machines: [
+      groups: [
         {
-          ...machine,
-          roots: [
-            {
-              ...fixture,
-              groups: [
-                {
-                  project: "Fixture project",
-                  workspace: null,
-                  entries: entries.slice(offset, offset + 100),
-                },
-              ],
-              next_offset: offset + 100 < entries.length ? offset + 100 : null,
-            },
-          ],
+          project: "Fixture project",
+          workspace: null,
+          entries: entries.slice(offset, offset + 1200),
         },
       ],
-      errors: [],
+      next_offset: offset + 1200 < entries.length ? offset + 1200 : null,
     }),
   };
 }
@@ -145,8 +134,8 @@ test("keeps a protected entry disabled and only sends a preview token after conf
   const data = report();
   const actions = vi.fn(
     async (action: string, args?: { root?: string; confirm?: string }) => {
-      if (action === "storage.report")
-        return args?.root ? data.page(0) : data.overview;
+      if (action === "storage.report") return data.overview;
+      if (action === "storage.root_page") return data.page(0);
       if (action === "storage.clean" && !args?.confirm) {
         return {
           dry_run: true,
@@ -211,10 +200,10 @@ test("filters outside the current page of a 22,048-entry root", async () => {
   const call = vi.fn(
     async (action: string, args?: { root?: string; offset?: number }) =>
       action === "storage.report"
-        ? args?.root
-          ? data.page(args.offset ?? 0)
-          : data.overview
-        : {},
+        ? data.overview
+        : action === "storage.root_page"
+          ? data.page(args?.offset ?? 0)
+          : {},
   );
   start(call);
   await openProject();

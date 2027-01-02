@@ -10,7 +10,6 @@ import {
   groupLabel,
   isPressure,
   isRecoverable,
-  machineKey,
   pathName,
   reasonLabel,
   sortGroups,
@@ -20,7 +19,6 @@ import {
   type Group,
   type Machine,
   type Policy,
-  type Report,
   type Root,
   type StorageCall,
   type Totals,
@@ -208,25 +206,17 @@ async function rootGroups(
   const groups = new Map<string, Group>();
   let offset = 0;
   while (!aborted()) {
-    const report = await call<Report>(
-      "storage.report",
+    const page = await call<Pick<Root, "groups" | "next_offset">>(
+      "storage.root_page",
       {
         root: root.path,
+        indexed_at: machine.index.indexed_at,
         offset,
-        limit: 100,
         ...(machine.client_id ? { client_id: machine.client_id } : {}),
       },
       socket,
     );
-    const current = report.machines.find(
-      (candidate) => machineKey(candidate) === machineKey(machine),
-    );
-    if (!current || current.index.indexed_at !== machine.index.indexed_at)
-      throw Error(tr("报告已更新，请重试读取。"));
-    const page = current.roots.find(
-      (candidate) => candidate.path === root.path,
-    );
-    if (!page) throw Error(tr("根目录报告不可用"));
+    if (aborted()) break;
     for (const group of page.groups) {
       const key = groupKey(group);
       const existing = groups.get(key);

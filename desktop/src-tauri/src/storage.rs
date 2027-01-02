@@ -106,6 +106,59 @@ impl Source {
         })
     }
 
+    async fn root_page(&self, query: &RootQuery, offset: u64) -> Result<RootPage> {
+        let mut args = json!({"root":query.root, "offset":offset, "limit":100});
+        if let Some(client_id) = &query.client_id {
+            args["client_id"] = json!(client_id);
+        }
+        let report = self.call("storage.report", args).await?;
+        let report =
+            machine(&report, query.client_id.as_deref()).context(crate::tr("根目录报告不可用"))?;
+        ensure!(
+            report["index"]["indexed_at"] == query.indexed_at,
+            crate::tr("报告已更新，请重试读取。")
+        );
+        let page = report["roots"]
+            .as_array()
+            .and_then(|roots| roots.iter().find(|root| root["path"] == query.root))
+            .context(crate::tr("根目录报告不可用"))?;
+        let next_offset = page["next_offset"].as_u64();
+        ensure!(
+            next_offset.is_none_or(|next| next > offset
+                && next <= offset.saturating_add(100)
+                && page["entry_count"]
+                    .as_u64()
+                    .is_some_and(|count| next < count)),
+            crate::tr("根目录报告不可用")
+        );
+        Ok(RootPage {
+            groups: page["groups"]
+                .as_array()
+                .context(crate::tr("根目录报告不可用"))?
+                .clone(),
+            next_offset,
+        })
+    }
+
+    async fn root_batch(&self, query: RootQuery) -> Result<RootPage> {
+        // Batch IPC handshakes while keeping each backend request within its
+        // 100-entry page limit and each WebView reply bounded.
+        const BATCH_PAGES: usize = 12;
+        let mut batch = RootPage {
+            groups: Vec::new(),
+            next_offset: Some(query.offset),
+        };
+        for _ in 0..BATCH_PAGES {
+            let Some(offset) = batch.next_offset else {
+                break;
+            };
+            let page = self.root_page(&query, offset).await?;
+            batch.groups.extend(page.groups);
+            batch.next_offset = page.next_offset;
+        }
+        Ok(batch)
+    }
+
     async fn call(&self, action: &str, args: Value) -> Result<Value> {
         if self.server {
             ensure!(
@@ -140,6 +193,21 @@ impl Source {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RootQuery {
+    root: String,
+    indexed_at: u64,
+    client_id: Option<String>,
+    offset: u64,
+}
+
+#[derive(serde::Serialize)]
+struct RootPage {
+    groups: Vec<Value>,
+    next_offset: Option<u64>,
+}
+
 #[tauri::command]
 pub async fn storage_request(
     window: tauri::WebviewWindow,
@@ -150,9 +218,12 @@ pub async fn storage_request(
 ) -> Result<Value, String> {
     async {
         require_main(&window)?;
-        Source::new(&rt.socket, server_socket)?
-            .call(&action, args)
-            .await
+        let source = Source::new(&rt.socket, server_socket)?;
+        if action == "storage.root_page" {
+            let batch = source.root_batch(serde_json::from_value(args)?).await?;
+            return Ok(serde_json::to_value(batch)?);
+        }
+        source.call(&action, args).await
     }
     .await
     .map_err(|error| error.to_string())
@@ -191,23 +262,21 @@ async fn totals(source: &Source, overview: &Value, client_id: Option<&str>) -> R
         if root["entry_count"].as_u64().unwrap_or(0) == 0 {
             continue;
         }
+        let query = RootQuery {
+            root: root["path"]
+                .as_str()
+                .context(crate::tr("根目录报告不可用"))?
+                .to_owned(),
+            indexed_at,
+            client_id: client_id.map(str::to_owned),
+            offset: 0,
+        };
         let mut offset = 0;
         loop {
-            let mut args = json!({"root":root["path"],"limit":100,"offset":offset});
-            if let Some(client_id) = client_id {
-                args["client_id"] = json!(client_id);
-            }
-            let report = source.call("storage.report", args).await?;
-            let report = machine(&report, client_id).context("machine report unavailable")?;
-            ensure!(
-                report["index"]["indexed_at"] == indexed_at,
-                "storage index changed; refresh the report"
-            );
-            let page = report["roots"].get(0).context("storage root unavailable")?;
-            for entry in page["groups"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let page = source.root_page(&query, offset).await?;
+            for entry in page
+                .groups
+                .iter()
                 .flat_map(|group| group["entries"].as_array().into_iter().flatten())
             {
                 if entry["cleanable"] == true
@@ -222,13 +291,9 @@ async fn totals(source: &Source, overview: &Value, client_id: Option<&str>) -> R
                     .pending
                     .saturating_add(u64::from(entry["state"] == "pending_reclaim"));
             }
-            let Some(next) = page["next_offset"].as_u64() else {
+            let Some(next) = page.next_offset else {
                 break;
             };
-            ensure!(
-                next > offset && next < 150_000,
-                "invalid inventory page offset"
-            );
             offset = next;
         }
     }
