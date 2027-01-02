@@ -327,6 +327,21 @@ async fn handle(
             Some(inventory) => inventory.reply(action, req["args"].clone(), None),
             None => Err(anyhow::anyhow!("storage inventory unavailable")),
         }
+    } else if crate::storage::lifecycle::supported(action) {
+        match inventory {
+            Some(inventory) => {
+                let engines: Vec<_> = connections.iter().map(|c| c.engine.clone()).collect();
+                crate::worker::storage_operation(
+                    inventory,
+                    &engines,
+                    action,
+                    req["args"].clone(),
+                    None,
+                )
+                .await
+            }
+            None => Err(anyhow::anyhow!("storage inventory unavailable")),
+        }
     } else {
         dispatch(&connections, action, req["args"].clone(), &shutdown).await
     };

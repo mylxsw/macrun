@@ -1,6 +1,12 @@
 //! Read-only inventory. The only writes are private, replaceable index files.
+#[doc(hidden)]
+pub mod dedup;
 mod fs;
+pub(crate) mod lifecycle;
+pub(crate) mod logs;
+pub use lifecycle::Policy;
 mod scan;
+pub(crate) mod trash;
 
 use crate::model::now;
 use anyhow::{Result, ensure};
@@ -34,6 +40,7 @@ const SLICE_ENTRIES: usize = 512;
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub watch_roots: Vec<String>,
+    pub policy: Policy,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -100,6 +107,7 @@ enum Kind {
     Task,
     MirrorState,
     Tombstone,
+    Trash,
     Log,
     Archive,
     ProjectDirectory,
@@ -198,6 +206,8 @@ struct Entry {
     reason: String,
     marker: Option<Marker>,
     complete: bool,
+    #[serde(default)]
+    protection: lifecycle::Protection,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -291,6 +301,9 @@ pub struct Inventory {
     status: RwLock<ScanStatus>,
     requested: AtomicBool,
     notify: Notify,
+    defaults: Policy,
+    lifecycle: std::sync::Mutex<()>,
+    notices: std::sync::Mutex<(bool, u64, u64)>,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -303,6 +316,16 @@ struct ScanStatus {
 
 impl Inventory {
     pub fn new(cache: PathBuf, roots: Vec<Root>, role: &'static str) -> Result<Arc<Self>> {
+        Self::with_policy(cache, roots, role, Policy::default())
+    }
+
+    pub(crate) fn with_policy(
+        cache: PathBuf,
+        roots: Vec<Root>,
+        role: &'static str,
+        defaults: Policy,
+    ) -> Result<Arc<Self>> {
+        defaults.validate()?;
         let mut unique = BTreeMap::<PathBuf, Root>::new();
         for root in roots {
             let existing = unique
@@ -324,6 +347,9 @@ impl Inventory {
             status: RwLock::default(),
             requested: AtomicBool::new(false),
             notify: Notify::new(),
+            defaults,
+            lifecycle: Default::default(),
+            notices: Default::default(),
         }))
     }
 
@@ -331,6 +357,8 @@ impl Inventory {
         let index = self.index.read().unwrap().clone();
         let indexed_at = index.as_ref().map(|i| i.indexed_at);
         let mut totals = Breakdown::default();
+        let policy =
+            Policy::read(&self.cache, &self.defaults).unwrap_or_else(|_| self.defaults.clone());
         let mut roots = Vec::new();
         if let Some(index) = &index {
             for indexed in &index.roots {
@@ -376,7 +404,7 @@ impl Inventory {
                     groups
                         .entry((entry.project.as_deref(), workspace))
                         .or_default()
-                        .push(entry);
+                        .push(lifecycle::report_entry(root, entry, &policy));
                 }
                 let groups: Vec<_> = groups.into_iter()
                     .map(|((project, workspace), entries)| json!({"project":project,"workspace":workspace,"entries":entries}))
@@ -417,6 +445,12 @@ impl Inventory {
         }
     }
 
+    fn invalidate(&self) {
+        if !self.requested.swap(true, Ordering::Relaxed) {
+            self.notify.notify_one();
+        }
+    }
+
     pub(crate) fn reply(&self, kind: &str, args: Value, profile: Option<&str>) -> Result<Value> {
         let query = Query::parse(args)?;
         if kind == "storage.scan" {
@@ -448,12 +482,12 @@ impl Inventory {
         let _ = tokio::task::spawn_blocking(move || service.load()).await;
         loop {
             let started_at = now();
+            self.requested.store(false, Ordering::Relaxed);
             *self.status.write().unwrap() = ScanStatus {
                 running: true,
                 started_at: Some(started_at),
                 ..Default::default()
             };
-            self.requested.store(false, Ordering::Relaxed);
             let mut scan = scan::Scan::new(self.roots.clone(), self.cache.clone());
             let error = loop {
                 if stop.is_cancelled() {

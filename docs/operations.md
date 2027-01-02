@@ -17,7 +17,7 @@ Both server and worker write one JSON line to **stderr** per handled operation, 
 
 Connection, reconnection, persistence failures and interrupted-task recovery are also logged. Command text, environment values, file contents, screenshots and MCP argument/result payloads are omitted. MCP server/tool names are included. Use `task.get` for full task output and error details. A malformed sync job ID returns `invalid_argument` rather than closing the request with a UUID parser error.
 
-Use `journalctl -u macrun-server -f` on Linux, and `tail -f` on the worker plist's `StandardErrorPath` on macOS (examples below). These logs require rebuilding and restarting **both** binaries after upgrading; editing source alone does not update running services. Configure retention through journald or your chosen file log rotation tool.
+Use `journalctl -u macrun-server -f` on Linux, and `tail -f` on the worker plist's `StandardErrorPath` on macOS (examples below). These logs require rebuilding and restarting both binaries after upgrading. Service-manager stderr retention is configured independently from Macrun's managed log rotation.
 
 ## Linux server: systemd
 
@@ -255,3 +255,69 @@ macrun --workspace /absolute/source/project sync --watch --interval-ms 1000
 ```
 
 Keep it in a terminal, stop with Ctrl-C, or configure its own service if requested. A running server does not start watchers. Avoid duplicate watchers for one mirror. Wait for complete sync before executing against changed source; bind commands to the returned workspace generation, and coordinate external writers if immutable input is required. New peers coordinate commands, writes and sync through workspace leases. See [performance, limits and transfer recovery](performance.md) for event-based watch, strict hashing, stream negotiation and resumable uploads.
+
+## Storage lifecycle
+
+`macrun storage report` reads the latest inventory and `macrun storage scan`
+requests a refresh. By default lifecycle commands address the server. Pass the
+global `--client ID` to address a worker through the server, or pass `--local`
+to the storage subcommand and point `--socket` at the worker control socket.
+Policy changes require the relevant machine's control socket.
+
+Use the absolute entry path from the inventory. For a worker scratch workspace,
+this is the directory containing `.macrun-scratch.json`, one level above its
+`work` payload.
+
+```bash
+macrun storage clean "$entry"                           # Preview
+macrun storage clean "$entry" --confirm "$preview_id"   # Move into the trash
+macrun storage trash                                    # List recoverable entries
+macrun storage restore "$trash_id"
+macrun storage trash purge "$trash_id"                   # Preview permanent purge
+macrun storage trash purge "$trash_id" --confirm "$trash_id"
+macrun storage audit --limit 25
+```
+
+Copy the `confirm` value from the clean preview. An occupied restore destination
+keeps the trashed copy recoverable. Move or rename the occupying entry, then retry.
+Each filesystem keeps its own `.macrun-trash`. A move into it reduces active-store
+usage, and the filesystem releases blocks when the trash entry is purged.
+Audit records distinguish moved bytes from estimated reclaimed bytes. A pending
+audit record after interruption means the operation's outcome needs inspection.
+
+`storage adopt PATH` gives a top-level directory in a work or watch root, or an
+archive in the desktop `recovered/` directory, a validated ownership marker.
+`storage release PATH` removes adoption or clears a scratch workspace's keep flag.
+`storage pin PATH` protects a managed directory, and `storage pin PATH --unpin`
+clears that protection. Unmarked archives require explicit adoption. GUL-130
+remains excluded from automatic cleanup even after adoption.
+
+`macrun storage policy` returns configured and effective values.
+Use `macrun storage policy --set '{"keep_notice_days":7,"keep_expiry_days":14}'`
+to update selected keys. Initial values come from `[storage.policy]` in the server
+or worker TOML. Configure `storage.watch_roots` in the same TOML. Watch roots
+start as read-only discovery sources. By default, retained scratch workspaces
+become pending after seven idle days and enter trash after fourteen. Adopted
+projects and archives use fourteen days, verified orphan mirror state uses
+thirty days, and trash uses seven days. Set a day threshold to zero to disable
+that rule. Mirror states without a verified source record remain protected.
+
+The disk guard reports low space below 15% or 20 GiB by default. It stages
+eligible managed entries in oldest-idle order, limited by the per-filesystem
+space deficit and bytes already staged. It preserves the trash recovery window
+and reports unmanaged candidates for review. A restored or recently used entry
+has at least one hour of protection from pressure-based staging.
+
+The worker stores compacted tombstones in `dedup/records.sqlite3` and reads legacy
+JSON tombstones during migration. Tombstones remain permanent until
+`allow_request_replay=true` is configured. With that opt-in, the default
+`tombstone_days` is 90. A value of zero means permanent retention. **After a
+tombstone expires, replaying the same request ID may execute the request again.**
+Before downgrading to a binary that only reads JSON tombstones, preserve and
+export the compacted records into that binary's supported layout to retain
+deduplication across the rollback.
+
+Macrun rotates its managed `server.log` and `worker.log` at 64 MiB with three
+backups by default. The bundled worker writes its managed log in the desktop
+data root. macOS Desktop sends startup errors to `worker.stderr.log`. External
+service-manager stderr sinks follow their own retention configuration.

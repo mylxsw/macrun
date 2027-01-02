@@ -173,9 +173,23 @@ async fn reports_use_index_over_server_worker_local_cli_and_mcp() {
         .as_u64()
         .unwrap();
     assert!((task_count..=task_count + 20).contains(&worker_count));
-    assert_eq!(
-        find_root(&report, "desktop_data")["categories"]["managed"]["file_count"],
-        1
+    let desktop = find_root(&report, "desktop_data");
+    assert!(
+        desktop["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|group| group["entries"].as_array().unwrap())
+            .any(|entry| entry["kind"] == "archive" && entry["file_count"] == 1)
+    );
+    assert!(
+        desktop["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|group| group["entries"].as_array().unwrap())
+            .any(|entry| entry["kind"] == "log"
+                && entry["path"].as_str().unwrap().ends_with("worker.log"))
     );
     assert_eq!(
         find_root(&report, "external")["categories"]["external"]["file_count"],
@@ -372,6 +386,250 @@ async fn reports_use_index_over_server_worker_local_cli_and_mcp() {
     let payload: Value =
         serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
     assert!(find_root(&payload, "worker_data")["usage"]["physical_bytes"].is_number());
+    worker.kill().await.unwrap();
+    server.kill().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storage_cleanup_round_trip_uses_cli_remote_worker_and_local_control() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let work = root.join("work");
+    fs::create_dir(&work).unwrap();
+    fs::write(
+        root.join("config.toml"),
+        "[storage.policy]\nautomatic = false\n",
+    )
+    .unwrap();
+
+    let init = command(&root, &["init", "--data", "server"])
+        .output()
+        .await
+        .unwrap();
+    assert!(init.status.success());
+    let port = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut server = command(
+        &root,
+        &[
+            "--socket",
+            "server.sock",
+            "serve",
+            "--listen",
+            &port.to_string(),
+            "--data",
+            "server",
+            "--config",
+            "config.toml",
+        ],
+    )
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn()
+    .unwrap();
+    until("server socket", Duration::from_secs(5), || async {
+        root.join("server.sock").exists().then_some(())
+    })
+    .await;
+    let mut worker = command(
+        &root,
+        &[
+            "worker",
+            "--server",
+            &port.to_string(),
+            "--cert",
+            "server/cert.der",
+            "--token-file",
+            "server/token",
+            "--data",
+            "worker",
+            "--work-directory",
+            work.to_str().unwrap(),
+            "--control-socket",
+            "control/worker.sock",
+            "--config",
+            "config.toml",
+        ],
+    )
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn()
+    .unwrap();
+    let status = until("worker registration", Duration::from_secs(10), || async {
+        let status = call(&root, &["--socket", "server.sock", "status"]).await;
+        (status["connected"] == true && root.join("control/worker.sock").exists()).then_some(status)
+    })
+    .await;
+    let client = status["workers"][0]["client_id"].as_str().unwrap();
+    let created = call(
+        &root,
+        &[
+            "--socket",
+            "server.sock",
+            "--client",
+            client,
+            "call",
+            "workspace.scratch.create",
+            "--args",
+            r#"{"name":"lifecycle","keep":true}"#,
+        ],
+    )
+    .await;
+    let payload = Path::new(created["path"].as_str().unwrap());
+    let workspace = payload.parent().unwrap().to_str().unwrap();
+    fs::write(payload.join("result.txt"), "fixture").unwrap();
+    let age = Duration::from_secs(16 * 86_400);
+    let mark_old = || {
+        let at = std::time::SystemTime::now() - age;
+        let owner = Path::new(workspace).join(".macrun-scratch.json");
+        let mut marker: Value = serde_json::from_slice(&fs::read(&owner).unwrap()).unwrap();
+        marker["created_at"] = json!(macrun::model::now() - age.as_millis() as u64);
+        fs::write(owner, marker.to_string()).unwrap();
+        for entry in walkdir::WalkDir::new(workspace) {
+            std::fs::File::open(entry.unwrap().path())
+                .unwrap()
+                .set_modified(at)
+                .unwrap();
+        }
+    };
+
+    let next_preview = || async {
+        let mut last_request = Instant::now() - Duration::from_secs(1);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if last_request.elapsed() >= Duration::from_millis(400) {
+                    call(
+                        &root,
+                        &[
+                            "--socket",
+                            "control/worker.sock",
+                            "storage",
+                            "scan",
+                            "--local",
+                        ],
+                    )
+                    .await;
+                    last_request = Instant::now();
+                }
+                let output = command(
+                    &root,
+                    &[
+                        "--socket",
+                        "server.sock",
+                        "--client",
+                        client,
+                        "storage",
+                        "clean",
+                        workspace,
+                    ],
+                )
+                .output()
+                .await
+                .unwrap();
+                if output.status.success() {
+                    let preview: Value = serde_json::from_slice(&output.stdout).unwrap();
+                    if preview["items"][0]["confirm"].is_string() {
+                        break preview;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(75)).await;
+            }
+        })
+        .await
+        .expect("expired work appears in preview")
+    };
+
+    mark_old();
+    let preview = next_preview().await;
+    let clean = |token| {
+        let root = &root;
+        async move {
+            call(
+                root,
+                &[
+                    "--socket",
+                    "control/worker.sock",
+                    "storage",
+                    "clean",
+                    "--local",
+                    workspace,
+                    "--confirm",
+                    token,
+                ],
+            )
+            .await
+        }
+    };
+    assert_eq!(preview["items"][0]["rule"], "keep_expired");
+    assert_eq!(preview["dry_run"], true);
+    assert!(payload.join("result.txt").exists());
+    let moved = clean(preview["items"][0]["confirm"].as_str().unwrap()).await;
+    let id = moved["item"]["id"].as_str().unwrap();
+    assert!(!payload.exists());
+    let trash = call(
+        &root,
+        &[
+            "--socket",
+            "server.sock",
+            "--client",
+            client,
+            "storage",
+            "trash",
+        ],
+    )
+    .await;
+    assert_eq!(trash["items"][0]["id"], id);
+    let restored = call(
+        &root,
+        &[
+            "--socket",
+            "control/worker.sock",
+            "storage",
+            "restore",
+            "--local",
+            id,
+        ],
+    )
+    .await;
+    assert_eq!(restored["result"], "restored");
+    assert_eq!(
+        fs::read_to_string(payload.join("result.txt")).unwrap(),
+        "fixture"
+    );
+
+    mark_old();
+    let second_preview = next_preview().await;
+    let second = clean(second_preview["items"][0]["confirm"].as_str().unwrap()).await;
+    assert_ne!(second["item"]["id"], id);
+    let audit = call(
+        &root,
+        &[
+            "--socket",
+            "server.sock",
+            "--client",
+            client,
+            "storage",
+            "audit",
+        ],
+    )
+    .await;
+    let audit_actions: Vec<_> = audit["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(audit_actions, ["trash", "restore", "trash"]);
+    eprintln!(
+        "created_keep={} preview={} trash={} restore={} second_trash={} audit={audit_actions:?}",
+        created["keep"],
+        preview["items"][0]["rule"],
+        trash["items"].as_array().unwrap().len(),
+        restored["result"],
+        !payload.exists()
+    );
     worker.kill().await.unwrap();
     server.kill().await.unwrap();
 }

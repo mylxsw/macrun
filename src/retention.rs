@@ -1,6 +1,18 @@
-use anyhow::{Result, ensure};
+use crate::storage::{
+    dedup,
+    trash::{self, Event},
+};
+use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::path::Path;
+fn entry_exists(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn old(path: &Path, cutoff: u64) -> bool {
     std::fs::symlink_metadata(path).ok().is_some_and(|m| {
         m.is_file()
@@ -68,11 +80,14 @@ pub fn sync_jobs(data: &Path, cutoff: u64) -> Result<usize> {
             continue;
         }
         let path = entry.path();
-        if let Ok(bytes) = std::fs::read(path.join("result.json"))
+        if std::fs::symlink_metadata(path.join("result.json")).is_ok_and(|meta| meta.is_file())
+            && let Ok(bytes) = std::fs::read(path.join("result.json"))
             && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+            && v["job_id"].as_str() == path.file_name().and_then(std::ffi::OsStr::to_str)
             && v["ended_at"].as_u64().is_some_and(|t| t < cutoff)
         {
-            std::fs::remove_dir_all(path)?;
+            let _lease = crate::workspace::Lease::for_cleanup(std::slice::from_ref(&path))?;
+            trash_task(data, &path, "sync_job_retention", "automatic")?;
             removed += 1;
         }
         if removed >= 1000 {
@@ -124,7 +139,10 @@ pub struct TaskStorage {
 
 fn directory_bytes(path: &Path) -> Result<u64> {
     let mut bytes = 0u64;
-    for entry in walkdir::WalkDir::new(path).follow_links(false) {
+    for entry in walkdir::WalkDir::new(path)
+        .follow_links(false)
+        .same_file_system(true)
+    {
         let entry = entry?;
         if entry.file_type().is_file() {
             bytes = bytes.saturating_add(entry.metadata()?.len());
@@ -157,25 +175,65 @@ fn task_usage(path: &Path, workspace: &Path) -> Result<(u64, u64)> {
     Ok((total, workspace_bytes))
 }
 
-fn remove_workspace(task: &Path, workspace: &Path) -> Result<()> {
+fn trash_task(data: &Path, path: &Path, rule: &str, actor: &str) -> Result<trash::Item> {
+    let root = std::path::absolute(data)?;
+    let path = std::path::absolute(path)?;
+    trash::move_owned(
+        &root,
+        &root,
+        &path,
+        Event {
+            actor,
+            scope: None,
+            action: "trash",
+            path: Some(&path),
+            rule,
+            bytes: 0,
+        },
+        None,
+    )
+}
+
+fn retire_workspace(
+    data: &Path,
+    task: &Path,
+    workspace: &Path,
+    rule: &str,
+    actor: &str,
+) -> Result<()> {
     ensure!(
         crate::snapshot::task_workspace(task)? == workspace,
         "task snapshot path changed"
     );
-    if std::fs::symlink_metadata(workspace).is_ok_and(|meta| meta.is_dir()) {
-        std::fs::remove_dir_all(workspace)?;
+    if !std::fs::symlink_metadata(workspace).is_ok_and(|meta| meta.is_dir()) {
+        return Ok(());
     }
-    if !workspace.starts_with(task) {
-        match std::fs::remove_dir(workspace.parent().unwrap()) {
-            Ok(()) => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
-                ) => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
+    let cache = std::path::absolute(data)?;
+    let task = std::path::absolute(task)?;
+    let workspace = std::path::absolute(workspace)?;
+    let root = if workspace.starts_with(&task) {
+        cache.clone()
+    } else {
+        workspace
+            .ancestors()
+            .nth(5)
+            .context("invalid snapshot root")?
+            .to_path_buf()
+    };
+    trash::move_owned(
+        &cache,
+        &root,
+        &workspace,
+        Event {
+            actor,
+            scope: None,
+            action: "trash",
+            path: Some(&workspace),
+            rule,
+            bytes: 0,
+        },
+        Some(&task),
+    )?;
     Ok(())
 }
 
@@ -206,9 +264,9 @@ pub fn task_info(data: &Path, ident: &str, active: bool) -> Result<Value> {
             .is_none_or(|end| end > crate::model::now())
     {
         Some("active")
-    } else if path.join("process.json").try_exists()? {
+    } else if entry_exists(&path.join("process.json"))? {
         Some("process_recovery")
-    } else if path.join("transfer.json").try_exists()? {
+    } else if entry_exists(&path.join("transfer.json"))? {
         Some("transfer")
     } else {
         None
@@ -219,21 +277,59 @@ pub fn task_info(data: &Path, ident: &str, active: bool) -> Result<Value> {
 
 /// Explicit deletion follows the same ownership and deduplication rules as retention.
 pub fn delete_task(data: &Path, ident: &str, active: bool) -> Result<()> {
+    delete_task_with_actor(data, ident, active, "worker_control", None, None).map(|_| ())
+}
+
+pub(crate) fn delete_task_with_actor(
+    data: &Path,
+    ident: &str,
+    active: bool,
+    actor: &str,
+    scope: Option<&str>,
+    expected: Option<(u64, u64)>,
+) -> Result<trash::Item> {
     let info = task_info(data, ident, active)?;
     ensure!(info["cleanable"] == true, "task is protected from cleanup");
     let path = data.join("tasks").join(ident);
     let workspace = crate::snapshot::task_workspace(&path)?;
     let _lease = crate::workspace::Lease::for_cleanup(&[path.clone(), workspace.clone()])?;
-    let record: Value = serde_json::from_slice(&std::fs::read(path.join("result.json"))?)?;
-    let dedup = data.join("dedup");
-    if let Ok(meta) = std::fs::symlink_metadata(&dedup) {
-        ensure!(meta.is_dir(), "invalid dedup directory");
+    let cache = std::path::absolute(data)?;
+    let original = std::path::absolute(&path)?;
+    let locked = trash::Locked::open(&original, true)?;
+    if let Some(identity) = expected {
+        locked.ensure_identity(identity)?;
     }
+    let bytes = trash::verify_unpinned(&locked)?;
+    let audit = trash::Audit::open(&cache, true)?;
+    let record: Value = serde_json::from_slice(&std::fs::read(path.join("result.json"))?)?;
+    ensure!(
+        record["task_id"] == ident && terminal(&record),
+        "task record changed"
+    );
+    ensure!(
+        !entry_exists(&path.join("process.json"))? && !entry_exists(&path.join("transfer.json"))?,
+        "task is protected from cleanup"
+    );
     let tombstone = serde_json::json!({"task_id":ident,"kind":record["kind"],"request_fingerprint":record["request_fingerprint"],"status":record["status"],"started_at":record["started_at"],"ended_at":record["ended_at"],"history_expired":true});
-    crate::wire::atomic_json(&dedup.join(format!("{ident}.json")), &tombstone)?;
-    remove_workspace(&path, &workspace)?;
-    std::fs::remove_dir_all(path)?;
-    Ok(())
+    dedup::persist(data, ident, &tombstone)?;
+    if !workspace.starts_with(&path) {
+        retire_workspace(data, &path, &workspace, "explicit_task_snapshot", actor)?;
+    }
+    trash::move_locked(
+        &cache,
+        &original,
+        &locked,
+        Event {
+            actor,
+            scope,
+            action: "trash",
+            path: Some(&original),
+            rule: "explicit_task",
+            bytes,
+        },
+        &audit,
+        None,
+    )
 }
 
 struct StoredTask {
@@ -296,27 +392,17 @@ pub fn task_storage(
             continue;
         }
         let eligible = (|| -> Result<Value> {
-            let record_path = match std::fs::symlink_metadata(path.join("result.json")) {
+            let record_path = path.join("result.json");
+            let record: Value = match std::fs::symlink_metadata(&record_path) {
                 Ok(meta) => {
                     ensure!(meta.is_file(), "invalid task record");
-                    path.join("result.json")
+                    serde_json::from_slice(&std::fs::read(record_path)?)?
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    let dedup = data.join("dedup");
-                    ensure!(
-                        std::fs::symlink_metadata(&dedup)?.is_dir(),
-                        "invalid dedup directory"
-                    );
-                    let tombstone = dedup.join(format!("{ident}.json"));
-                    ensure!(
-                        std::fs::symlink_metadata(&tombstone)?.is_file(),
-                        "invalid dedup record"
-                    );
-                    tombstone
+                    dedup::required(data, &ident)?
                 }
                 Err(e) => return Err(e.into()),
             };
-            let record: Value = serde_json::from_slice(&std::fs::read(record_path)?)?;
             ensure!(record["task_id"] == ident, "task identity mismatch");
             Ok(record)
         })();
@@ -331,7 +417,7 @@ pub fn task_storage(
             || !record["ended_at"]
                 .as_u64()
                 .is_some_and(|end| end <= timestamp)
-            || path.join("process.json").try_exists()?
+            || entry_exists(&path.join("process.json"))?
         {
             continue;
         }
@@ -346,7 +432,7 @@ pub fn task_storage(
                 Err(_) => report.errors += 1,
             }
             // Keep ownership information while a resumable upload is still recent or busy.
-            if path.join("transfer.json").try_exists()? {
+            if entry_exists(&path.join("transfer.json"))? {
                 continue;
             }
         }
@@ -360,7 +446,7 @@ pub fn task_storage(
             workspace_bytes,
         });
     }
-    candidates.sort_by_key(|task| (task.record["ended_at"].as_u64().unwrap(), task.path.clone()));
+    candidates.sort_by_key(|task| (retention_time(&task.record), task.path.clone()));
     let history_cutoff = timestamp.saturating_sub(u64::from(safety.retention_days) * 86_400_000);
     let snapshot_cutoff =
         timestamp.saturating_sub(u64::from(safety.snapshot_retention_days) * 86_400_000);
@@ -368,7 +454,7 @@ pub fn task_storage(
     let budget_cutoff = timestamp.saturating_sub(3_600_000);
     // Reclaim bulky execution copies before sacrificing any task history.
     for task in &mut candidates {
-        let end = task.record["ended_at"].as_u64().unwrap();
+        let end = retention_time(&task.record);
         let expired = end < snapshot_cutoff;
         let pressure = report.task_bytes > report.limit_bytes && end < budget_cutoff;
         let workspace = &task.workspace;
@@ -382,10 +468,19 @@ pub fn task_storage(
             let result = (|| -> Result<()> {
                 let path = task.path.join("result.json");
                 let mut record: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-                // Expire the reference first. Failed deletion is retried on the next sweep.
+                retire_workspace(
+                    data,
+                    &task.path,
+                    workspace,
+                    if expired {
+                        "snapshot_retention"
+                    } else {
+                        "task_storage_limit"
+                    },
+                    "automatic",
+                )?;
                 record["workspace_expired"] = serde_json::json!(true);
                 crate::wire::atomic_json(&path, &record)?;
-                remove_workspace(&task.path, workspace)?;
                 Ok(())
             })();
             if result.is_err() {
@@ -398,7 +493,7 @@ pub fn task_storage(
         }
     }
     for task in &mut candidates {
-        let end = task.record["ended_at"].as_u64().unwrap();
+        let end = retention_time(&task.record);
         if end >= history_cutoff && !(report.task_bytes > report.limit_bytes && end < budget_cutoff)
         {
             continue;
@@ -425,15 +520,17 @@ pub fn task_storage(
         let result = (|| -> Result<()> {
             let record = &task.record;
             let ident = record["task_id"].as_str().unwrap();
-            let dedup = data.join("dedup");
-            if let Ok(meta) = std::fs::symlink_metadata(&dedup) {
-                ensure!(meta.is_dir(), "dedup storage must be a real directory");
-            }
             let tombstone = serde_json::json!({"task_id":ident,"kind":record["kind"],"request_fingerprint":record["request_fingerprint"],"status":record["status"],"started_at":record["started_at"],"ended_at":record["ended_at"],"history_expired":true});
-            // Persist dedup before removing data. A retry can never re-execute an expired request.
-            crate::wire::atomic_json(&dedup.join(format!("{ident}.json")), &tombstone)?;
-            remove_workspace(&task.path, &task.workspace)?;
-            std::fs::remove_dir_all(&task.path)?;
+            dedup::persist(data, ident, &tombstone)?;
+            let rule = if end < history_cutoff {
+                "task_retention"
+            } else {
+                "task_storage_limit"
+            };
+            if !task.workspace.starts_with(&task.path) {
+                retire_workspace(data, &task.path, &task.workspace, rule, "automatic")?;
+            }
+            trash_task(data, &task.path, rule, "automatic")?;
             Ok(())
         })();
         if result.is_err() {
@@ -449,7 +546,7 @@ pub fn task_storage(
         update_usage(task, &mut report);
     }
     for task in &mut candidates {
-        if task.record["ended_at"].as_u64().unwrap() >= timestamp.saturating_sub(7 * 86_400_000) {
+        if retention_time(&task.record) >= timestamp.saturating_sub(7 * 86_400_000) {
             continue;
         }
         let path = task.path.join("result.json");
@@ -475,6 +572,13 @@ pub fn task_storage(
     }
     report.over_limit = report.task_bytes > report.limit_bytes;
     Ok(report)
+}
+
+fn retention_time(record: &Value) -> u64 {
+    record["ended_at"]
+        .as_u64()
+        .unwrap_or_default()
+        .max(record["storage_restored_at"].as_u64().unwrap_or_default())
 }
 
 fn update_usage(task: &mut StoredTask, report: &mut TaskStorage) {

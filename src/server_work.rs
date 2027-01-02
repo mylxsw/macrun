@@ -1,5 +1,9 @@
 //! Owned temporary workspaces shared by server and worker lifecycle code.
-use crate::{model::Fault, workspace::Lease};
+use crate::{
+    model::Fault,
+    storage::trash::{self, Audit, Event, Locked},
+    workspace::Lease,
+};
 use anyhow::{Result, ensure};
 use fs2::FileExt;
 use serde_json::{Value, json};
@@ -203,7 +207,10 @@ fn marker(dir: &Path, ident: &str) -> Result<Value> {
 
 fn newest_mtime(path: &Path) -> Result<u64> {
     let mut newest = 0u64;
-    for entry in walkdir::WalkDir::new(path).follow_links(false) {
+    for entry in walkdir::WalkDir::new(path)
+        .follow_links(false)
+        .same_file_system(true)
+    {
         let entry = entry?;
         let modified = std::fs::symlink_metadata(entry.path())?.modified()?;
         if let Ok(elapsed) = modified.duration_since(std::time::UNIX_EPOCH) {
@@ -215,7 +222,10 @@ fn newest_mtime(path: &Path) -> Result<u64> {
 
 fn tree_bytes(path: &Path) -> u64 {
     let mut bytes = 0u64;
-    for entry in walkdir::WalkDir::new(path).follow_links(false) {
+    for entry in walkdir::WalkDir::new(path)
+        .follow_links(false)
+        .same_file_system(true)
+    {
         let Ok(entry) = entry else { continue };
         if let Ok(meta) = std::fs::symlink_metadata(entry.path())
             && meta.is_file()
@@ -346,10 +356,10 @@ impl Scratch {
             std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()),
             "scratch path is not a real directory"
         );
-        let (_lease, _lock) = cleanup_lock(&path, protected)?;
+        let (_lease, lock) = cleanup_lock(&path, protected)?;
         marker(&path, &ident)?;
         let bytes = tree_bytes(&path);
-        delete_contents(&path)?;
+        retire_scratch(&self.work, &path, &lock, "scratch_cli", "explicit_scratch")?;
         Ok(json!({"removed":true,"path":requested,"id":ident,"bytes":bytes}))
     }
 
@@ -389,7 +399,7 @@ impl Scratch {
             {
                 continue;
             }
-            let (_lease, _lock) = match cleanup_lock(&path, protected) {
+            let (_lease, lock) = match cleanup_lock(&path, protected) {
                 Ok(guards) => guards,
                 Err(error)
                     if error
@@ -418,7 +428,7 @@ impl Scratch {
                 continue;
             }
             let bytes = tree_bytes(&path);
-            if delete_contents(&path).is_ok() {
+            if retire_scratch(&self.work, &path, &lock, "automatic", "scratch_expired").is_ok() {
                 removed += 1;
                 reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
             } else {
@@ -429,7 +439,7 @@ impl Scratch {
     }
 }
 
-fn cleanup_lock(path: &Path, protected: &[PathBuf]) -> Result<(Lease, File)> {
+fn cleanup_lock(path: &Path, protected: &[PathBuf]) -> Result<(Lease, Locked)> {
     if protected
         .iter()
         .any(|active| active.starts_with(path) || path.starts_with(active))
@@ -437,24 +447,37 @@ fn cleanup_lock(path: &Path, protected: &[PathBuf]) -> Result<(Lease, File)> {
         return Err(Fault::new("busy", "workspace has unresolved process recovery").into());
     }
     let lease = Lease::for_cleanup(&[path.to_path_buf()])?;
-    Ok((lease, locked_directory(path, true)?))
+    let lock = Locked::open(path, true).map_err(|error| {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+        {
+            Fault::new("busy", "scratch workspace is in use").into()
+        } else {
+            error
+        }
+    })?;
+    Ok((lease, lock))
 }
 
-fn delete_contents(path: &Path) -> Result<()> {
-    // Keep the ownership record until the rest is gone so a partial cleanup is retryable.
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        if entry.file_name() == MARKER {
-            continue;
-        }
-        if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(entry.path())?;
-        } else {
-            fs::remove_file(entry.path())?;
-        }
-    }
-    fs::remove_file(path.join(MARKER))?;
-    fs::remove_dir(path)?;
+fn retire_scratch(root: &Path, path: &Path, lock: &Locked, actor: &str, rule: &str) -> Result<()> {
+    let bytes = trash::verify_unpinned(lock)?;
+    let audit = Audit::open(root, true)?;
+    trash::move_locked(
+        root,
+        path,
+        lock,
+        Event {
+            actor,
+            scope: None,
+            action: "trash",
+            path: Some(path),
+            rule,
+            bytes,
+        },
+        &audit,
+        None,
+    )?;
     Ok(())
 }
 

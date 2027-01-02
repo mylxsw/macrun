@@ -357,3 +357,439 @@ fn worker_reports_scope_private_roots_and_workspace_namespaces() {
     assert_eq!(work["entry_count"], 1);
     assert_eq!(work["usage"]["file_count"], 2);
 }
+
+const OPERATOR: lifecycle::Caller<'static> = lifecycle::Caller {
+    profile: None,
+    actor: "test_operator",
+};
+
+fn lifecycle(inventory: &Inventory, kind: &str, args: Value) -> Value {
+    inventory.lifecycle(kind, args, OPERATOR, &[]).unwrap()
+}
+
+fn publish(inventory: &Inventory) {
+    inventory
+        .publish(
+            index(
+                inventory.roots.clone(),
+                &inventory.cache,
+                Activity::default(),
+            ),
+            now(),
+        )
+        .unwrap();
+}
+
+fn set_age(path: &Path, days: u64) {
+    let modified = std::time::SystemTime::now() - Duration::from_secs(days * 86_400);
+    for entry in walkdir::WalkDir::new(path).contents_first(true) {
+        let entry = entry.unwrap();
+        if !entry.file_type().is_symlink() {
+            File::open(entry.path())
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+    }
+}
+
+fn scratch_fixture(work: &Path, name: &str, days: u64) -> PathBuf {
+    let scratch = crate::server_work::Scratch::server(work);
+    let row = scratch
+        .create(Some(name), now().saturating_sub(days * 86_400_000), true)
+        .unwrap();
+    let path = PathBuf::from(row["path"].as_str().unwrap());
+    stdfs::write(path.join("fixture"), "kept data").unwrap();
+    set_age(&path, days);
+    path
+}
+
+#[test]
+fn lifecycle_revalidates_expiry_and_locks_and_restores_without_clobbering() {
+    let (_temp, root_path) = fixture();
+    let work = root_path.join("work");
+    stdfs::create_dir(&work).unwrap();
+    let vault = Inventory::new(root_path, vec![root(&work, Role::ServerWork)], "test").unwrap();
+    let old = scratch_fixture(&work, "old", 16);
+    let pending = scratch_fixture(&work, "pending", 8);
+    let fresh = scratch_fixture(&work, "recent", 3);
+    let unmarked = work.join(".macrun/scratch/untracked");
+    stdfs::create_dir(&unmarked).unwrap();
+    let malformed = work.join(".macrun/scratch/incomplete");
+    stdfs::create_dir(&malformed).unwrap();
+    stdfs::write(
+        malformed.join(crate::server_work::MARKER),
+        r#"{"kind":"scratch","id":"wrong"}"#,
+    )
+    .unwrap();
+    publish(&vault);
+    let preview = lifecycle(&vault, "storage.clean", json!({"path":old}));
+    let token = preview["items"][0]["confirm"].clone();
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["items"][0]["rule"], "keep_expired");
+    assert!(!vault.cache.join(trash::STATE).exists());
+    assert_eq!(
+        lifecycle(&vault, "storage.clean", json!({"path":pending}))["items"][0]["state"],
+        "pending_reclaim"
+    );
+    for path in [&fresh, &unmarked, &malformed] {
+        assert_eq!(
+            lifecycle(&vault, "storage.clean", json!({"path":path}))["items"][0]["protected"],
+            true
+        );
+    }
+    let request = json!({"path":old,"confirm":token});
+    let guard = crate::server_work::Scratch::server(&work)
+        .pin(&old)
+        .unwrap()
+        .unwrap();
+    assert!(
+        vault
+            .lifecycle("storage.clean", request.clone(), OPERATOR, &[])
+            .is_err()
+    );
+    drop(guard); // Releases the directory lock and resets the idle clock.
+    assert!(
+        vault
+            .lifecycle("storage.clean", request.clone(), OPERATOR, &[])
+            .is_err()
+    );
+    set_age(&old, 16);
+    publish(&vault);
+    let request = json!({"path":old,"confirm":lifecycle(&vault, "storage.clean", json!({"path":old}))["items"][0]["confirm"]});
+    let lease = crate::workspace::Lease::pin(std::slice::from_ref(&old)).unwrap();
+    assert!(
+        vault
+            .lifecycle("storage.clean", request.clone(), OPERATOR, &[])
+            .is_err()
+    );
+    drop(lease);
+    assert!(
+        vault
+            .lifecycle(
+                "storage.clean",
+                request.clone(),
+                OPERATOR,
+                std::slice::from_ref(&old)
+            )
+            .is_err()
+    );
+
+    let moved = lifecycle(&vault, "storage.clean", request);
+    let id = &moved["item"]["id"];
+    assert!(!old.exists());
+    assert_eq!(
+        lifecycle(&vault, "storage.trash.list", json!({}))["items"][0]["id"],
+        *id
+    );
+    stdfs::create_dir(&old).unwrap();
+    stdfs::write(old.join("collision"), "sentinel").unwrap();
+    assert!(
+        vault
+            .lifecycle("storage.trash.restore", json!({"id":id}), OPERATOR, &[])
+            .is_err()
+    );
+    assert_eq!(
+        stdfs::read_to_string(old.join("collision")).unwrap(),
+        "sentinel"
+    );
+    stdfs::remove_file(old.join("collision")).unwrap();
+    stdfs::remove_dir(&old).unwrap();
+    lifecycle(&vault, "storage.trash.restore", json!({"id":id}));
+    assert_eq!(
+        stdfs::read_to_string(old.join("fixture")).unwrap(),
+        "kept data"
+    );
+    publish(&vault);
+    assert_eq!(
+        lifecycle(&vault, "storage.clean", json!({"path":old}))["items"][0]["rule"],
+        "kept_workspace"
+    );
+    let audit = lifecycle(&vault, "storage.audit", json!({}));
+    let rows = audit["entries"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row["action"] == "restore" && row["result"] == "failed")
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["action"] == "restore" && row["result"] == "succeeded")
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["action"] == "trash" && row["actor"] == "test_operator")
+    );
+
+    set_age(&old, 16);
+    publish(&vault);
+    let preview = lifecycle(&vault, "storage.clean", json!({"path":old}));
+    let moved = lifecycle(
+        &vault,
+        "storage.clean",
+        json!({"path":old,"confirm":preview["items"][0]["confirm"]}),
+    );
+    let id = moved["item"]["id"].as_str().unwrap();
+    let trash_dir = work.join(trash::TRASH).join(id);
+    let manifest = trash_dir.join("entry.json");
+    let mut item: Value = serde_json::from_slice(&stdfs::read(&manifest).unwrap()).unwrap();
+    item["moved_at"] = json!(now() - 8 * 86_400_000);
+    stdfs::write(&manifest, item.to_string()).unwrap();
+    vault.maintain(&[]).unwrap();
+    assert!(!trash_dir.exists());
+    assert_eq!(
+        lifecycle(&vault, "storage.audit", json!({}))["entries"][0]["rule"],
+        "trash_expired"
+    );
+}
+
+#[test]
+fn lifecycle_adoption_pin_release_and_failed_audit_leave_data_intact() {
+    let (_temp, path) = fixture();
+    let work = path.join("work");
+    let project = work.join("project");
+    let original = path.join("untouched");
+    stdfs::create_dir_all(&project).unwrap();
+    stdfs::create_dir(&original).unwrap();
+    symlink(&original, project.join("escape")).unwrap();
+    symlink(&project, work.join("alias")).unwrap();
+    stdfs::write(original.join("sentinel"), "untouched").unwrap();
+    let vault = Inventory::new(path.clone(), vec![root(&work, Role::External)], "test").unwrap();
+    assert!(
+        vault
+            .lifecycle(
+                "storage.adopt",
+                json!({"path":work.join("alias")}),
+                OPERATOR,
+                &[]
+            )
+            .is_err()
+    );
+    assert!(
+        vault
+            .lifecycle(
+                "storage.adopt",
+                json!({"path":work.join("../untouched")}),
+                OPERATOR,
+                &[]
+            )
+            .is_err()
+    );
+    lifecycle(&vault, "storage.adopt", json!({"path":project}));
+    lifecycle(&vault, "storage.pin", json!({"path":project,"pinned":true}));
+    publish(&vault);
+    assert_eq!(
+        lifecycle(&vault, "storage.clean", json!({"path":project}))["items"][0]["rule"],
+        "pinned"
+    );
+    lifecycle(
+        &vault,
+        "storage.pin",
+        json!({"path":project,"pinned":false}),
+    );
+    lifecycle(&vault, "storage.release", json!({"path":project}));
+    publish(&vault);
+    assert_eq!(
+        lifecycle(&vault, "storage.clean", json!({"path":project}))["items"][0]["protected"],
+        true
+    );
+
+    lifecycle(&vault, "storage.adopt", json!({"path":project}));
+    publish(&vault);
+    let preview = lifecycle(&vault, "storage.clean", json!({"path":project}));
+    let audit_path = path.join(trash::STATE).join("audit.sqlite3");
+    stdfs::rename(&audit_path, audit_path.with_extension("backup")).unwrap();
+    stdfs::create_dir(&audit_path).unwrap();
+    let confirm = preview["items"][0]["confirm"].clone();
+    assert!(confirm.is_string());
+    assert!(
+        vault
+            .lifecycle(
+                "storage.clean",
+                json!({"path":project,"confirm":confirm}),
+                OPERATOR,
+                &[]
+            )
+            .is_err()
+    );
+    assert!(project.exists());
+    assert!(!work.join(trash::TRASH).exists());
+    assert_eq!(
+        stdfs::read_to_string(original.join("sentinel")).unwrap(),
+        "untouched"
+    );
+}
+
+#[test]
+fn pressure_stages_managed_data_and_preserves_historical_archives() {
+    let (_temp, path) = fixture();
+    let work = path.join("work");
+    let project = work.join("adopted");
+    let unknown = work.join("unknown");
+    let desktop = path.join("desktop");
+    let historical = desktop.join("recovered/GUL-130");
+    let archive = desktop.join("recovered/future");
+    for dir in [&project, &unknown, &historical, &archive] {
+        stdfs::create_dir_all(dir).unwrap();
+        stdfs::write(dir.join("data"), "keep or reclaim according to policy").unwrap();
+    }
+    let vault = Inventory::new(
+        path,
+        vec![
+            root(&work, Role::WorkerWork),
+            root(&desktop, Role::DesktopData),
+        ],
+        "test",
+    )
+    .unwrap();
+    assert!(
+        vault
+            .lifecycle(
+                "storage.policy",
+                json!({"policy":{"keep_notice_days":15}}),
+                OPERATOR,
+                &[]
+            )
+            .is_err()
+    );
+    assert!(
+        vault
+            .lifecycle(
+                "storage.policy",
+                json!({"policy":{"pressure_percent":101}}),
+                OPERATOR,
+                &[]
+            )
+            .is_err()
+    );
+    assert_eq!(
+        lifecycle(&vault, "storage.policy", json!({}))["effective_tombstone_days"],
+        0
+    );
+    lifecycle(
+        &vault,
+        "storage.policy",
+        json!({"policy":{"pressure_gib":1000000}}),
+    );
+    for dir in [&project, &historical, &archive] {
+        lifecycle(&vault, "storage.adopt", json!({"path":dir}));
+        let marker = dir.join(lifecycle::MARKER);
+        let mut value: Value = serde_json::from_slice(&stdfs::read(&marker).unwrap()).unwrap();
+        value["adopted_at"] = json!(now() - 2 * 86_400_000);
+        stdfs::write(marker, value.to_string()).unwrap();
+        set_age(dir, 2);
+    }
+    publish(&vault);
+    vault.maintain(&[]).unwrap();
+    assert!(unknown.exists() && historical.exists());
+    assert!(!project.exists() && !archive.exists());
+    let entries = lifecycle(&vault, "storage.trash.list", json!({}));
+    assert_eq!(entries["items"].as_array().unwrap().len(), 2);
+    assert!(
+        entries["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["rule"] == "disk_pressure")
+    );
+    let id = &entries["items"][0]["id"];
+    assert_eq!(
+        lifecycle(&vault, "storage.trash.purge", json!({"id":id}))["dry_run"],
+        true
+    );
+    assert_eq!(
+        lifecycle(&vault, "storage.trash.list", json!({}))["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    lifecycle(&vault, "storage.trash.purge", json!({"id":id,"confirm":id}));
+    assert_eq!(
+        lifecycle(&vault, "storage.trash.list", json!({}))["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    lifecycle(
+        &vault,
+        "storage.policy",
+        json!({"policy":{"pressure_gib":0,"pressure_percent":0}}),
+    );
+    let restored = work.join("newly-adopted");
+    stdfs::create_dir(&restored).unwrap();
+    lifecycle(&vault, "storage.adopt", json!({"path":restored}));
+    publish(&vault);
+    vault.maintain(&[]).unwrap();
+    assert!(restored.exists());
+}
+
+#[test]
+fn legacy_tombstones_are_compacted_and_expire_only_with_a_finite_ttl() {
+    let (_temp, path) = fixture();
+    stdfs::create_dir(path.join("tasks")).unwrap();
+    let ident = uuid::Uuid::new_v4().to_string();
+    let legacy = path.join("dedup").join(format!("{ident}.json"));
+    crate::wire::atomic_json(
+        &legacy,
+        &json!({
+            "task_id":ident, "request_fingerprint":"same-request", "kind":"exec.start",
+            "status":"succeeded", "history_expired":true
+        }),
+    )
+    .unwrap();
+    set_age(&legacy, 95);
+    dedup::maintain(&path, 0, now()).unwrap();
+    assert!(!legacy.exists());
+    assert_eq!(
+        dedup::required(&path, &ident).unwrap()["request_fingerprint"],
+        "same-request"
+    );
+    dedup::maintain(&path, 90, now()).unwrap();
+    assert!(dedup::lookup(&path, &ident).unwrap().is_none());
+    assert_eq!(
+        trash::Audit::open(&path, false)
+            .unwrap()
+            .list(None, i64::MAX, 5)
+            .unwrap()[0]["rule"],
+        "request_replay_ttl"
+    );
+}
+
+#[test]
+fn mirror_cleanup_requires_a_verified_missing_source_without_pending_sync() {
+    let (_temp, path) = fixture();
+    let data = path.join("worker");
+    let unknown = data.join("mirrors/unmarked");
+    let source = path.join("sync-source");
+    let mirror = data.join("mirrors").join(
+        blake3::hash(source.to_str().unwrap().as_bytes())
+            .to_hex()
+            .as_str(),
+    );
+    for dir in [&unknown, &source, &mirror] {
+        stdfs::create_dir_all(dir).unwrap();
+    }
+    lifecycle::record_mirror_source(&mirror, &source).unwrap();
+    let inventory = Inventory::new(path, vec![root(&data, Role::WorkerData)], "test").unwrap();
+    set_age(&mirror, 31);
+    set_age(&unknown, 31);
+    publish(&inventory);
+    inventory.maintain(&[]).unwrap();
+    assert!(mirror.is_dir() && unknown.is_dir());
+    stdfs::remove_dir(source).unwrap();
+    stdfs::write(mirror.join("sync_incomplete.json"), "{}").unwrap();
+    set_age(&mirror, 31);
+    publish(&inventory);
+    inventory.maintain(&[]).unwrap();
+    assert!(mirror.is_dir());
+    stdfs::remove_file(mirror.join("sync_incomplete.json")).unwrap();
+    set_age(&mirror, 31);
+    publish(&inventory);
+    inventory.maintain(&[]).unwrap();
+    assert!(!mirror.exists() && unknown.exists());
+    assert_eq!(
+        lifecycle(&inventory, "storage.trash.list", json!({}))["items"][0]["rule"],
+        "orphan_mirror_expired"
+    );
+}

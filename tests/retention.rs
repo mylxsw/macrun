@@ -57,10 +57,9 @@ fn explicit_cleanup_preserves_sources_and_dedup_and_refuses_protected_tasks() {
     retention::delete_task(data.path(), ident, false).unwrap();
     assert!(!dir.exists());
     assert_eq!(fs::read(source.path().join("source")).unwrap(), b"keep");
-    let tombstone: Value = serde_json::from_slice(
-        &fs::read(data.path().join("dedup").join(format!("{ident}.json"))).unwrap(),
-    )
-    .unwrap();
+    let tombstone = macrun::storage::dedup::lookup(data.path(), ident)
+        .unwrap()
+        .unwrap();
     assert_eq!(tombstone["request_fingerprint"], "kept");
     assert_eq!(tombstone["history_expired"], true);
 }
@@ -173,14 +172,10 @@ fn budget_evicts_oldest_results_but_preserves_dedup_and_fresh_data() {
     assert!(!old.exists());
     assert!(fresh.join("workspace").exists());
     assert!(result.over_limit); // protected fresh data may exceed the soft budget
-    let tombstone: Value = serde_json::from_slice(
-        &fs::read(data.path().join("dedup").join(format!(
-            "{}.json",
-            old.file_name().unwrap().to_str().unwrap()
-        )))
-        .unwrap(),
-    )
-    .unwrap();
+    let tombstone =
+        macrun::storage::dedup::lookup(data.path(), old.file_name().unwrap().to_str().unwrap())
+            .unwrap()
+            .unwrap();
     assert_eq!(tombstone["history_expired"], true);
     assert_eq!(tombstone["request_fingerprint"], "kept");
     assert!(tombstone.get("result").is_none());

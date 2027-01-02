@@ -93,7 +93,7 @@ impl Scan {
     }
 }
 
-fn times(stat: &fs::Stat) -> (Option<u64>, Option<u64>) {
+pub(super) fn times(stat: &fs::Stat) -> (Option<u64>, Option<u64>) {
     let millis = |secs: i64, nanos: i64| {
         u64::try_from(secs)
             .ok()
@@ -271,6 +271,9 @@ impl Walk {
         };
         let fd = parent.dir.fd();
         let path = parent.path.join(&name);
+        if parent.path == self.result.root.path && name == super::trash::STATE {
+            return;
+        }
         if boundaries.contains(&path)
             || parent.path == cache
                 && (name == INDEX
@@ -449,6 +452,7 @@ fn active_overlap(activity: &Activity, path: &Path, boundary: bool) -> bool {
 fn layout(role: Role, path: &Path, dir: bool) -> Option<Kind> {
     let parts: Vec<_> = path.iter().map(OsStr::to_str).collect();
     let kind = match (role, parts.as_slice()) {
+        (_, [Some(super::trash::TRASH)]) if dir => Kind::Trash,
         (Role::WorkerWork | Role::ServerWork, [Some(".macrun")]) if dir => return None,
         (Role::WorkerWork, [Some(".macrun"), Some("w" | "snapshots")])
         | (Role::WorkerWork, [Some(".macrun"), Some("w" | "snapshots"), _])
@@ -573,11 +577,27 @@ fn identify(
         reason: "no_existing_cleanup_policy".to_owned(),
         marker: None,
         complete: true,
+        protection: Default::default(),
     };
+    row.protection.identity = Some(fs::identity(stat));
     if root.role == Role::External {
         row.state = State::Unmanaged;
         row.category = Category::External;
         row.reason = "external_read_only".to_owned();
+        if relative.components().count() == 1
+            && let Some(fd) = fd.filter(|_| !busy)
+        {
+            match super::lifecycle::management(fd) {
+                Ok(Some(marker)) if marker.adopted_at.is_some() => {
+                    row.category = Category::Managed;
+                    row.state = State::Idle;
+                    row.reason = "adopted".to_owned();
+                    row.protection.management = Some(marker);
+                }
+                Err(_) => row.protection.invalid_management = true,
+                _ => {}
+            }
+        }
         return (row, None);
     }
     if root.role == Role::WorkerWork
@@ -662,6 +682,28 @@ fn identify(
             unmanaged(&mut row, "unmanaged_path")
         }
         _ => {}
+    }
+    if matches!(kind, Kind::MirrorState)
+        && let Some(fd) = fd.filter(|_| !busy)
+    {
+        row.protection.orphan_mirror = super::lifecycle::orphan_mirror(fd, path).is_ok();
+    }
+    if matches!(
+        kind,
+        Kind::ManagedWorkspace | Kind::ProjectDirectory | Kind::Archive | Kind::Unknown
+    ) && let Some(fd) = fd.filter(|_| !busy)
+    {
+        match super::lifecycle::management(fd) {
+            Ok(marker) => {
+                if marker.as_ref().is_some_and(|m| m.adopted_at.is_some()) {
+                    row.category = Category::Managed;
+                    row.state = State::Idle;
+                    row.reason = "adopted".to_owned();
+                }
+                row.protection.management = marker;
+            }
+            Err(_) => row.protection.invalid_management = true,
+        }
     }
     let project = fd
         .filter(|_| !busy && row.state != State::Active)
