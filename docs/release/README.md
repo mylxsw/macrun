@@ -72,7 +72,7 @@ DMG 分发也不需要创建 App Store 商品页。
 
 ## 发布前版本准备
 
-目前版本统一为 `0.3.0`。发布新版本时先更新以下字段，并把修改合入 main：
+当前候选版本为 `0.3.5`。发布新版本时先更新以下字段，并把修改合入 main：
 
 - `Cargo.toml`、`desktop/src-tauri/Cargo.toml` 中本项目包版本。
 - `desktop/package.json`、`desktop/src-tauri/tauri.conf.json` 中版本。
@@ -82,6 +82,8 @@ DMG 分发也不需要创建 App Store 商品页。
 运行 `python3 scripts/release/release.py check --tag vX.Y.Z` 检查一致性。
 随后在 main 的该提交打标签并推送，再从 Actions 手动运行。标签必须包含本发布实现，
 旧标签不会自动获得新工作流脚本。签名身份和 bundle ID `dev.macrun.desktop` 保持稳定。
+GUL-293 的 `v0.3.4` 保留在原候选提交。修复合入后，在通过版本检查的 main
+提交上新建 `v0.3.5`，首次运行保持 `publish=false`，验收草稿和公证结果。
 
 ## 流水线与重试
 
