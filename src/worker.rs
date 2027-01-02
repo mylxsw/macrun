@@ -588,7 +588,8 @@ async fn handle(
             )
             .await?;
         let guard = engine.pin_workspace(&root)?;
-        let mirror_guard = crate::workspace::Lease::pin(&[engine.sync_state(&root)])?;
+        let mirror_guard =
+            crate::workspace::Lease::pin(&[engine.sync_state_for_resolved_root(&root)])?;
         Ok::<_, anyhow::Error>((root, guard, mirror_guard))
     }
     .await;
@@ -627,7 +628,9 @@ async fn handle(
             let _phase = crate::metrics::phase("manifest_receive");
             if task.request.args["stream_sync"] == true {
                 let root = task.project.root();
-                let state = engine.sync_state(&root).join("manifest.json");
+                let state = engine
+                    .sync_state_for_resolved_root(&root)
+                    .join("manifest.json");
                 let cached = crate::wire::blocking(move || sync::read_manifest(&state)).await?;
                 let matched = cached.as_ref().ok().is_some_and(|m| {
                     sync::digest(m).ok().as_deref() == task.request.args["manifest_digest"].as_str()
@@ -754,7 +757,7 @@ async fn receive_sync(
     if let Some(manifest) = task.manifest.clone() {
         progress(tx, "syncing").await;
         let root = task.project.root();
-        let state = engine.sync_state(&root);
+        let state = engine.sync_state_for_resolved_root(&root);
         let lease = Arc::new(
             crate::workspace::Lease::acquire(std::slice::from_ref(&root)).map_err(sync_error)?,
         );

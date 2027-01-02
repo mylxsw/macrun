@@ -162,6 +162,9 @@ impl Engine {
             );
         }
         std::fs::create_dir_all(data.join("tasks"))?;
+        // Resolve the configured data directory once. Storage operations then use
+        // descriptor-relative opens without following links below that boundary.
+        let data = std::fs::canonicalize(data)?;
         let key_path = data.join("request-key");
         let key = if key_path.exists() {
             std::fs::read(&key_path)?
@@ -329,7 +332,16 @@ impl Engine {
         })
     }
 
-    pub(crate) fn sync_state(&self, root: &Path) -> PathBuf {
+    /// Locate the committed manifest for a workspace. Sync and snapshot readers
+    /// use the same resolved root, including when the sync destination is new.
+    pub fn sync_state(&self, root: &Path) -> Result<PathBuf> {
+        let root = crate::workspace::resolve(root)?;
+        Ok(self.sync_state_for_resolved_root(&root))
+    }
+
+    // The worker has already resolved and checked this root at sync admission.
+    // Keep its state tied to that path throughout manifest negotiation and write.
+    pub(crate) fn sync_state_for_resolved_root(&self, root: &Path) -> PathBuf {
         if self
             .scratch
             .as_ref()
@@ -1724,7 +1736,7 @@ impl Engine {
         if a["snapshot"] == true {
             let _phase = crate::metrics::phase("snapshot_copy");
             let generation = crate::workspace::generation(&root)?;
-            let state = self.sync_state(&crate::workspace::resolve(&root)?);
+            let state = self.sync_state(&root)?;
             let mirror_guard = crate::workspace::Lease::pin(std::slice::from_ref(&state))?;
             let source = root.clone();
             let destination = match &self.work_directory {

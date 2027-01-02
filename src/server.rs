@@ -78,6 +78,7 @@ pub async fn serve_with_storage(
     use crate::storage::{Inventory, Role, Root};
     let mut roots = config.roots(None)?;
     let _lock = wire::lock(&data)?;
+    let data = std::fs::canonicalize(data)?;
     let work_directory = match work_directory {
         Some(path) => {
             anyhow::ensure!(path.is_absolute(), "server work directory must be absolute");

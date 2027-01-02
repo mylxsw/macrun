@@ -111,6 +111,8 @@ pub(crate) fn active_paths() -> Vec<PathBuf> {
     })
 }
 
+/// Read the committed manifest digest from the workspace. Mirror state lookup
+/// resolves the workspace path separately in `Engine::sync_state`.
 pub fn generation(root: &Path) -> Result<String> {
     Ok(std::fs::read_to_string(root.join(".macrun/generation"))?)
 }
