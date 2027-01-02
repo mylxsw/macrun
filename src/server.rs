@@ -347,8 +347,7 @@ async fn register_connection(
             }
         };
         wire::send(&mut send, &response).await?;
-        send.finish()?;
-        let _ = tokio::time::timeout(Duration::from_secs(3), send.stopped()).await;
+        conn.finish_handshake(&mut send).await?;
         return Ok(());
     }
     let Control::Hello {
@@ -373,7 +372,7 @@ async fn register_connection(
             },
         )
         .await?;
-        send.finish()?;
+        conn.finish_handshake(&mut send).await?;
         return Ok(());
     }
     let wants_fleet = status["capabilities"]

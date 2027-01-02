@@ -56,7 +56,7 @@ async fn real_quic_exchange_redeems_only_once() {
     let _ = server.await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_tcp_exchange_keeps_authentication_and_single_use() {
     let d = tempfile::tempdir().unwrap();
     wire::init_tls(d.path()).unwrap();
@@ -70,16 +70,22 @@ async fn real_tcp_exchange_keeps_authentication_and_single_use() {
         Some(addr),
     ));
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    let uri = pairing::create(d.path(), format!("tcp://{addr}")).unwrap();
-    let (_, token) = pairing::exchange(&uri, &d.path().join("client.der"))
-        .await
-        .unwrap();
-    assert!(pairing::authorized(d.path(), &token));
-    assert!(
-        pairing::exchange(&uri, &d.path().join("client.der"))
+    let certificate = d.path().join("client.der");
+    for _ in 0..24 {
+        let uri = pairing::create(d.path(), format!("tcp://{addr}")).unwrap();
+        let (_, token) = pairing::exchange(&uri, &certificate).await.unwrap();
+        assert!(pairing::authorized(d.path(), &token));
+        let error = pairing::exchange(&uri, &certificate)
             .await
-            .is_err()
-    );
+            .err()
+            .expect("used invitation must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("invitation invalid or already used"),
+            "{error}"
+        );
+    }
     let conn = macrun::transport::connect_tcp(&addr.to_string(), &d.path().join("cert.der"))
         .await
         .unwrap();
@@ -90,11 +96,14 @@ async fn real_tcp_exchange_keeps_authentication_and_single_use() {
     )
     .await
     .unwrap();
-    // Reject followed by immediate connection close may arrive as EOF. Neither
-    // transport may admit the unauthorized Hello or return Welcome.
-    if let Ok(reply) = wire::recv::<_, serde_json::Value>(&mut recv).await {
-        assert_eq!(reply["type"], "reject");
-    }
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        wire::recv::<_, serde_json::Value>(&mut recv),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reply["type"], "reject");
     server.abort();
     let _ = server.await;
 }

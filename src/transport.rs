@@ -20,6 +20,7 @@ type MuxStream = Compat<yamux::Stream>;
 type Reader = tokio::io::ReadHalf<MuxStream>;
 type Writer = tokio::io::WriteHalf<MuxStream>;
 type Open = oneshot::Sender<Result<yamux::Stream>>;
+type Drain = oneshot::Sender<Result<()>>;
 
 #[derive(Clone)]
 pub enum Connection {
@@ -30,6 +31,7 @@ pub struct Tcp {
     open: mpsc::Sender<Open>,
     incoming: Mutex<mpsc::Receiver<yamux::Stream>>,
     stop: CancellationToken,
+    drain: mpsc::Sender<Drain>,
     closed: CancellationToken,
 }
 impl Drop for Tcp {
@@ -113,6 +115,27 @@ impl Connection {
             }
             Self::Tcp(c) => c.closed.cancelled().await,
         }
+    }
+    /// Deliver a terminal handshake reply before closing the connection.
+    pub(crate) async fn finish_handshake(&self, send: &mut SendStream) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            match self {
+                Self::Quic(_) => {
+                    send.finish()?;
+                    let _ = send.stopped().await;
+                }
+                Self::Tcp(tcp) => {
+                    send.shutdown().await?;
+                    // Yamux stream shutdown queues a FIN. The connection driver
+                    // must flush the response and FIN before dropping TLS.
+                    let (done, flushed) = oneshot::channel();
+                    tcp.drain.send(done).await?;
+                    flushed.await??;
+                }
+            }
+            Ok(())
+        })
+        .await?
     }
     pub fn rtt(&self) -> Option<Duration> {
         match self {
@@ -234,13 +257,14 @@ fn multiplex<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         .set_max_connection_receive_window(Some(16 * 1024 * 1024));
     let mut connection = yamux::Connection::new(stream.compat(), config, mode);
     let (open, mut requests) = mpsc::channel::<Open>(64);
+    let (drain, mut drains) = mpsc::channel::<Drain>(1);
     let (inbound, incoming) = mpsc::channel(64);
     let stop = CancellationToken::new();
     let closed = CancellationToken::new();
     let (cancel, ended) = (stop.clone(), closed.clone());
     tokio::spawn(async move {
         let mut waiting = None;
-        let work = futures_util::future::poll_fn(move |cx| {
+        let work = futures_util::future::poll_fn(|cx| {
             if waiting.is_none() {
                 match requests.poll_recv(cx) {
                     Poll::Ready(Some(request)) => waiting = Some(request),
@@ -269,13 +293,27 @@ fn multiplex<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             }
             Poll::Pending
         });
-        tokio::select! {_=work=>{},_=cancel.cancelled()=>{}}
+        let flush = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            flush = drains.recv() => flush,
+            _ = work => None,
+        };
+        if let Some(done) = flush {
+            tokio::select! {
+                _ = cancel.cancelled() => {},
+                result = futures_util::future::poll_fn(|cx| connection.poll_close(cx)) => {
+                    let _ = done.send(result.map_err(Into::into));
+                }
+            }
+        }
         ended.cancel();
     });
     Connection::Tcp(Arc::new(Tcp {
         open,
         incoming: Mutex::new(incoming),
         stop,
+        drain,
         closed,
     }))
 }
