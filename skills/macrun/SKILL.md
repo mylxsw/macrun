@@ -58,8 +58,9 @@ fourteen by default.
 On the server host, use `macrun scratch --run 'COMMAND'` for extraction, reviews and local builds, including when launching over SSH. It sets the working directory and `MACRUN_WORKSPACE` and isolates the process home and temporary paths inside scratch. For a temporary file use `mktemp "$TMPDIR/probe.XXXXXXXX"`, which selects the private directory on macOS and Linux. Use `--keep` to retain the new folder or `--in PATH` to operate in a previously created one. `macrun download --keep REMOTE` prints a held server-host file path. Use the matching scratch removal command on each host after verifying the artifact. See [the CLI reference](references/cli.md).
 
 Use `storage_report` or `macrun storage report` to check indexed usage. Use
-`storage_clean` with the path and host returned by `workspace_scratch` in
-this MCP connection. First omit `confirm` to preview. After explicit approval,
+`storage_clean` in the same MCP connection with the `path` returned by
+`workspace_scratch` and the `host` passed when creating it. First omit
+`confirm` to preview. After explicit approval,
 repeat with the preview's `confirm` value to move the workspace to recoverable
 trash. Worker targets must match the original `client_id` when multiple
 workers are online. Use `macrun storage clean PATH` to preview eligible
