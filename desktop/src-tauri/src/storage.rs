@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 use tauri::Manager;
+use tokio::sync::Notify;
 
 const ROOTS_FILE: &str = "storage-watch-roots.json";
 const WORKER_CONFIG: &str = "worker-storage.toml";
@@ -114,10 +115,9 @@ impl Source {
         let report = self.call("storage.report", args).await?;
         let report =
             machine(&report, query.client_id.as_deref()).context(crate::tr("根目录报告不可用"))?;
-        ensure!(
-            report["index"]["indexed_at"] == query.indexed_at,
-            crate::tr("报告已更新，请重试读取。")
-        );
+        if report["index"]["indexed_at"] != query.indexed_at {
+            return Err(IndexChanged.into());
+        }
         let page = report["roots"]
             .as_array()
             .and_then(|roots| roots.iter().find(|root| root["path"] == query.root))
@@ -229,12 +229,30 @@ pub async fn storage_request(
     .map_err(|error| error.to_string())
 }
 
-#[derive(Clone, Copy, Default, serde::Serialize)]
-pub struct Totals {
+#[derive(Debug)]
+struct IndexChanged;
+
+impl std::fmt::Display for IndexChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::tr("报告已更新，请重试读取。"))
+    }
+}
+
+impl std::error::Error for IndexChanged {}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Summary {
     pub used: u64,
     pub recoverable: u64,
-    pub pending: u64,
+    pub cleanable_entries: u64,
     pub indexed_at: u64,
+}
+
+#[derive(Default, serde::Serialize)]
+pub struct Totals {
+    #[serde(flatten)]
+    summary: Summary,
+    roots: std::collections::BTreeMap<String, u64>,
 }
 
 fn machine<'a>(report: &'a Value, client_id: Option<&str>) -> Option<&'a Value> {
@@ -252,11 +270,15 @@ async fn totals(source: &Source, overview: &Value, client_id: Option<&str>) -> R
         .as_array()
         .context("invalid storage roots")?;
     let mut totals = Totals {
-        indexed_at,
+        summary: Summary {
+            indexed_at,
+            ..Default::default()
+        },
         ..Default::default()
     };
     for root in roots {
-        totals.used = totals
+        totals.summary.used = totals
+            .summary
             .used
             .saturating_add(root["usage"]["physical_bytes"].as_u64().unwrap_or(0));
         if root["entry_count"].as_u64().unwrap_or(0) == 0 {
@@ -272,6 +294,7 @@ async fn totals(source: &Source, overview: &Value, client_id: Option<&str>) -> R
             offset: 0,
         };
         let mut offset = 0;
+        let mut recoverable = 0u64;
         loop {
             let page = source.root_page(&query, offset).await?;
             for entry in page
@@ -282,22 +305,32 @@ async fn totals(source: &Source, overview: &Value, client_id: Option<&str>) -> R
                 if entry["cleanable"] == true
                     && entry["category"] == "managed"
                     && entry["complete"] == true
+                    && entry["pinned"] != true
+                    && entry["state"] != "active"
                 {
-                    totals.recoverable = totals
-                        .recoverable
-                        .saturating_add(entry["physical_bytes"].as_u64().unwrap_or(0));
+                    recoverable =
+                        recoverable.saturating_add(entry["physical_bytes"].as_u64().unwrap_or(0));
+                    totals.summary.cleanable_entries =
+                        totals.summary.cleanable_entries.saturating_add(1);
                 }
-                totals.pending = totals
-                    .pending
-                    .saturating_add(u64::from(entry["state"] == "pending_reclaim"));
             }
             let Some(next) = page.next_offset else {
                 break;
             };
             offset = next;
         }
+        totals.summary.recoverable = totals.summary.recoverable.saturating_add(recoverable);
+        if recoverable > 0 {
+            totals.roots.insert(query.root, recoverable);
+        }
     }
     Ok(totals)
+}
+
+#[derive(serde::Serialize)]
+pub struct TotalsError {
+    code: &'static str,
+    message: String,
 }
 
 #[tauri::command]
@@ -306,7 +339,7 @@ pub async fn storage_totals(
     rt: tauri::State<'_, Runtime>,
     server_socket: Option<PathBuf>,
     client_id: Option<String>,
-) -> Result<Totals, String> {
+) -> Result<Totals, TotalsError> {
     async {
         require_main(&window)?;
         let source = Source::new(&rt.socket, server_socket)?;
@@ -324,48 +357,154 @@ pub async fn storage_totals(
         .await?
     }
     .await
-    .map_err(|error| error.to_string())
+    .map_err(|error| TotalsError {
+        code: if error.is::<IndexChanged>() {
+            "index_changed"
+        } else {
+            "unavailable"
+        },
+        message: error.to_string(),
+    })
 }
 
 #[derive(Clone, Copy)]
-pub struct Cached {
+struct Cached {
     checked_at: u64,
-    pub totals: Totals,
+    totals: Summary,
+}
+
+#[derive(Default)]
+struct TraySession {
+    generation: u64,
+    connected: bool,
+    cached: Option<Cached>,
+}
+
+impl TraySession {
+    fn set_connected(&mut self, connected: bool) -> bool {
+        if self.connected == connected {
+            return false;
+        }
+        self.connected = connected;
+        self.generation = self.generation.wrapping_add(1);
+        self.cached = None;
+        true
+    }
+
+    fn accept(&mut self, generation: u64, result: Result<Cached>) {
+        if self.generation == generation
+            && let Ok(cached) = result
+        {
+            self.cached = Some(cached);
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct TrayInventory {
+    session: Mutex<TraySession>,
+    changed: Notify,
+}
+
+impl TrayInventory {
+    pub fn set_connected(&self, connected: bool) {
+        if self.session.lock().unwrap().set_connected(connected) {
+            self.changed.notify_one();
+        }
+    }
+
+    pub fn summary(&self) -> Option<Summary> {
+        self.session
+            .lock()
+            .unwrap()
+            .cached
+            .map(|cached| cached.totals)
+    }
+
+    pub fn decorate(&self, snapshot: &mut Value) {
+        if let (Some(snapshot), Some(summary)) = (snapshot.as_object_mut(), self.summary()) {
+            snapshot.insert("storage_inventory".into(), json!(summary));
+        }
+    }
 }
 
 pub async fn refresh_tray(app: &tauri::AppHandle) {
     let rt = app.state::<Runtime>();
-    let summary = app.state::<Mutex<Option<Cached>>>();
-    let cached = *summary.lock().unwrap();
-    let current = now();
+    let inventory = app.state::<TrayInventory>();
     let source = Source {
         socket: rt.socket.clone(),
         server: false,
     };
-    let result = async {
-        let report = source.call("storage.report", json!({"limit":0})).await?;
-        let overview = machine(&report, None).context("machine report unavailable")?;
-        let generation = overview["index"]["indexed_at"].as_u64();
-        if let Some(cached) = cached
-            && generation == Some(cached.totals.indexed_at)
-            && current.saturating_sub(cached.checked_at) < 300_000
-        {
-            return Ok(cached);
+    while !rt.exiting.load(Ordering::SeqCst) {
+        let (connected, generation, cached) = {
+            let session = inventory.session.lock().unwrap();
+            (session.connected, session.generation, session.cached)
+        };
+        if !connected {
+            inventory.changed.notified().await;
+            continue;
         }
-        let totals = tokio::time::timeout(Duration::from_secs(25), totals(&source, overview, None))
-            .await??;
-        Ok::<_, anyhow::Error>(Cached {
-            checked_at: current,
-            totals,
-        })
+        let refresh = async {
+            let report = source.call("storage.report", json!({"limit":0})).await?;
+            let overview = machine(&report, None).context("machine report unavailable")?;
+            let indexed_at = overview["index"]["indexed_at"].as_u64();
+            let current = now();
+            if let Some(cached) = cached
+                && indexed_at == Some(cached.totals.indexed_at)
+                && current.saturating_sub(cached.checked_at) < 300_000
+            {
+                return Ok(cached);
+            }
+            let totals =
+                tokio::time::timeout(Duration::from_secs(25), totals(&source, overview, None))
+                    .await??;
+            Ok(Cached {
+                checked_at: current,
+                totals: totals.summary,
+            })
+        };
+        let result = tokio::select! {
+            result = refresh => result,
+            _ = inventory.changed.notified() => continue,
+        };
+        let delay = if result.is_ok() { 20 } else { 1 };
+        inventory.session.lock().unwrap().accept(generation, result);
+        tokio::select! {
+            _ = inventory.changed.notified() => {},
+            _ = tokio::time::sleep(Duration::from_secs(delay)) => {},
+        }
     }
-    .await;
-    *summary.lock().unwrap() = result.ok();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_retains_last_success_on_error_and_ignores_previous_sessions() {
+        let mut session = TraySession::default();
+        assert!(session.set_connected(true));
+        let generation = session.generation;
+        let summary = Summary {
+            used: 100,
+            recoverable: 20,
+            cleanable_entries: 1,
+            indexed_at: 9,
+        };
+        let cached = Cached {
+            checked_at: 10,
+            totals: summary,
+        };
+        session.accept(generation, Ok(cached));
+        session.accept(generation, Err(IndexChanged.into()));
+        assert_eq!(session.cached.unwrap().totals, summary);
+        assert!(!session.set_connected(true));
+        assert_eq!(session.cached.unwrap().totals, summary);
+        assert!(session.set_connected(false));
+        assert!(session.set_connected(true));
+        session.accept(generation, Ok(cached));
+        assert!(session.cached.is_none());
+    }
 
     #[test]
     fn watch_roots_replace_only_the_storage_roots_of_an_existing_config() -> Result<()> {

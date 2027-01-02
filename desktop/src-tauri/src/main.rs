@@ -433,7 +433,10 @@ fn read_app_state(app: &tauri::AppHandle) -> Value {
     let running = child
         .as_mut()
         .is_some_and(|c| c.try_wait().ok().flatten().is_none());
-    json!({"locale":localization::locale(),"preferences":*rt.preferences.lock().unwrap(),"worker_running":running,"worker_starting":rt.starting.load(Ordering::SeqCst),"snapshot":*rt.snapshot.lock().unwrap(),"settings":rt.settings.lock().unwrap().public_value(),"data_dir":rt.data,"legacy_running":system.legacy_running,"legacy_detected":system.legacy_detected,"autostart":system.autostart,"platform":std::env::consts::OS})
+    let mut snapshot = rt.snapshot.lock().unwrap().clone();
+    app.state::<storage::TrayInventory>()
+        .decorate(&mut snapshot);
+    json!({"locale":localization::locale(),"preferences":*rt.preferences.lock().unwrap(),"worker_running":running,"worker_starting":rt.starting.load(Ordering::SeqCst),"snapshot":snapshot,"settings":rt.settings.lock().unwrap().public_value(),"data_dir":rt.data,"legacy_running":system.legacy_running,"legacy_detected":system.legacy_detected,"autostart":system.autostart,"platform":std::env::consts::OS})
 }
 
 #[cfg(test)]
@@ -1336,7 +1339,7 @@ fn main() {
                 system_state: Mutex::new(None),
             });
             app.manage(Mutex::new(None::<tray::Presentation>));
-            app.manage(Mutex::new(None::<storage::Cached>));
+            app.manage(storage::TrayInventory::default());
             let handle = app.handle().clone();
             if !isolated_preview() {
                 app.global_shortcut().register("Control+Alt+Super+Period")?;
@@ -1510,14 +1513,7 @@ fn main() {
             });
             let tray_handle = handle.clone();
             tauri::async_runtime::spawn(async move {
-                while !tray_handle
-                    .state::<Runtime>()
-                    .exiting
-                    .load(Ordering::SeqCst)
-                {
-                    storage::refresh_tray(&tray_handle).await;
-                    tokio::time::sleep(Duration::from_secs(20)).await;
-                }
+                storage::refresh_tray(&tray_handle).await;
             });
             tauri::async_runtime::spawn(async move {
                 loop {
@@ -1528,15 +1524,10 @@ fn main() {
                         loop {
                             let mut v: Value = wire::recv(&mut stream).await?;
                             let rt = handle.state::<Runtime>();
-                            if let Some(summary) = *handle
-                                .state::<Mutex<Option<storage::Cached>>>()
-                                .lock()
-                                .unwrap()
-                                && v.is_object()
-                            {
-                                v["storage_inventory"] = json!(summary.totals);
-                            }
+                            let inventory = handle.state::<storage::TrayInventory>();
+                            inventory.set_connected(v.is_object());
                             *rt.snapshot.lock().unwrap() = v.clone();
+                            inventory.decorate(&mut v);
                             let active = v["tasks"].as_array().is_some_and(|tasks| {
                                 tasks
                                     .iter()
@@ -1592,10 +1583,9 @@ fn main() {
                         overlay_visible(&handle, false);
                         let rt = handle.state::<Runtime>();
                         *rt.snapshot.lock().unwrap() = Value::Null;
-                        *handle
-                            .state::<Mutex<Option<storage::Cached>>>()
-                            .lock()
-                            .unwrap() = None;
+                        handle
+                            .state::<storage::TrayInventory>()
+                            .set_connected(false);
                         tray_status(&handle, &Value::Null);
                         #[cfg(target_os = "macos")]
                         native_panel::update(&handle, &Value::Null);

@@ -34,6 +34,9 @@ export type Root = {
   entry_count: number;
   complete: boolean;
   omitted_entries: number;
+  errors: number;
+  skipped_active: number;
+  skipped_mounts: number;
   groups: Group[];
   next_offset: number | null;
 };
@@ -51,12 +54,13 @@ export type Report = {
   machines: Machine[];
   errors: { client_id: string; code: string }[];
 };
-export type Totals = {
+export type StorageSummary = {
   used: number;
   recoverable: number;
-  pending: number;
+  cleanable_entries: number;
   indexed_at: number;
 };
+export type Totals = StorageSummary & { roots: Record<string, number> };
 export type Preview = {
   path: string;
   bytes: number;
@@ -142,7 +146,8 @@ export const stateLabel = (state: string) =>
     held: tr("保留"),
     idle: tr("闲置"),
     unmanaged: tr("未纳管"),
-    pending_reclaim: tr("待回收"),
+    pending_reclaim: tr("即将到期"),
+    cleanable: tr("可清理"),
   })[state] ?? state;
 export const machineKey = (machine: Machine) =>
   JSON.stringify([machine.role, machine.client_id ?? null]);
@@ -161,7 +166,7 @@ const reasonLabels: Record<string, () => string> = {
   unmanaged_path: () => tr("目录尚未采纳"),
   external_read_only: () => tr("外部目录默认只读"),
   kept_workspace: () => tr("保留工作区尚未到期"),
-  keep_notice: () => tr("已进入回收提醒期，尚未到期"),
+  keep_notice: () => tr("保留期限即将到期，暂受保护"),
   keep_expired: () => tr("工作区保留期限已过"),
   scratch_retention: () => tr("临时工作区尚未到期"),
   scratch_expired: () => tr("临时工作区已到期"),
@@ -310,13 +315,18 @@ export function isPressure(disk: Root["disk"], policy?: Policy) {
   );
 }
 
-export function trayStorageLabel(totals?: Totals | null) {
+export function trayStorageLabel(
+  totals?: StorageSummary | null,
+  available = false,
+) {
   return totals
     ? tr(
-        "{0} 占用 · {1} 可回收 · {2} 待回收",
+        "{0} 占用 · {1} 可回收 · {2} 项可清理",
         bytes(totals.used),
         bytes(totals.recoverable),
-        totals.pending,
+        totals.cleanable_entries,
       )
-    : tr("查看存储");
+    : available
+      ? tr("正在统计存储…")
+      : tr("查看存储");
 }

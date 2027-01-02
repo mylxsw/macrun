@@ -6,6 +6,7 @@ import {
   render,
   screen,
   within,
+  waitFor,
 } from "@testing-library/react";
 import { setLanguage } from "../src/i18n.mjs";
 import { StoragePage } from "../src/StoragePage";
@@ -27,6 +28,9 @@ const root: Root = {
   disk: null,
   complete: true,
   omitted_entries: 0,
+  errors: 0,
+  skipped_active: 0,
+  skipped_mounts: 0,
   entry_count: 2,
   groups: [],
   next_offset: null,
@@ -63,15 +67,16 @@ const summarize = async () => ({
   used: 4096,
   recoverable: 4096,
   indexed_at: machine.index.indexed_at!,
-  pending: 0,
+  cleanable_entries: 1,
+  roots: { [root.path]: 4096 },
 });
 
-function start(call: ReturnType<typeof vi.fn>) {
+function start(call: ReturnType<typeof vi.fn>, measure = summarize) {
   render(
     <StoragePage
       onSettings={vi.fn()}
       call={call as StorageCall}
-      summarize={summarize}
+      summarize={measure}
     />,
   );
 }
@@ -183,7 +188,7 @@ test("keeps a protected entry disabled and only sends a preview token after conf
   fireEvent.click(screen.getByRole("button", { name: "Preview cleanup" }));
   modal = await screen.findByRole("dialog", { name: "Cleanup preview" });
   fireEvent.click(within(modal).getByRole("button", { name: "Move to Trash" }));
-  expect(await screen.findByText("Action completed")).toBeTruthy();
+  expect(await screen.findByText("Moved to Trash")).toBeTruthy();
   expect(actions).toHaveBeenCalledWith("storage.clean", {
     path: entry.path,
     confirm: "reviewed-token",
@@ -243,4 +248,141 @@ test("restores the selected trash ID and refreshes the list", async () => {
   fireEvent.click(within(modal).getByRole("button", { name: "Restore" }));
   expect(await screen.findByText("Trash is empty")).toBeTruthy();
   expect(call).toHaveBeenCalledWith("storage.trash.restore", { id: item.id });
+});
+
+test("opens the most recoverable root and distinguishes expiring and unmeasured items", async () => {
+  const incomplete: Entry = {
+    ...locked,
+    physical_bytes: 0,
+    logical_bytes: 0,
+    file_count: 0,
+    complete: false,
+  };
+  const notice: Entry = {
+    ...locked,
+    path: "/fixture/notice",
+    state: "pending_reclaim",
+    reason: "keep_notice",
+  };
+  const partial: Entry = { ...incomplete, path: "/fixture/partial", ...usage };
+  const data = report([entry, notice, incomplete, partial]);
+  const selected = data.overview.machines[0];
+  Object.assign(selected.roots[0], { complete: false, skipped_active: 1 });
+  selected.roots.unshift({
+    ...root,
+    path: "/larger",
+    role: "worker_data",
+    usage: { ...usage, physical_bytes: 1_000_000 },
+  });
+  const call = vi.fn(async (action: string) => {
+    if (action === "storage.report") return data.overview;
+    if (action === "storage.root_page") return data.page(0);
+    return {};
+  });
+  start(call);
+  expect(await screen.findByText("1 eligible for cleanup")).toBeTruthy();
+  expect(
+    screen.getByRole("button", { name: /Worker workspace.*reclaimable/ }),
+  ).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "View eligible items" }));
+  expect(
+    (screen.getByRole("combobox", { name: "Sort" }) as HTMLSelectElement).value,
+  ).toBe("recoverable");
+  expect(
+    screen.getByText("1 in-use directory excluded from usage"),
+  ).toBeTruthy();
+  expect(screen.queryByText(/This root report is incomplete/)).toBeNull();
+  fireEvent.click(
+    await screen.findByRole("button", { name: /Fixture project/ }),
+  );
+  expect(
+    screen.getByRole("button", { name: /notice.*Expiring soon/ }),
+  ).toBeTruthy();
+  expect(
+    screen.getByRole("button", { name: /locked.*Not measured/ }),
+  ).toBeTruthy();
+  expect(
+    screen.getByRole("button", { name: /expired.*Eligible for cleanup/ }),
+  ).toBeTruthy();
+  expect(
+    screen.getByRole("button", { name: /partial.*At least 4.00 KiB/ }),
+  ).toBeTruthy();
+});
+
+test("backs out when cleanup removes the only entry and links to Trash", async () => {
+  const data = report([entry]);
+  let cleaned = false;
+  const call = vi.fn(async (action: string, args?: { confirm?: string }) => {
+    if (action === "storage.report")
+      return cleaned ? report([]).overview : data.overview;
+    if (action === "storage.root_page")
+      return cleaned ? { groups: [], next_offset: null } : data.page(0);
+    if (action === "storage.trash.list")
+      return { items: [], errors: [], next_offset: null };
+    if (action === "storage.clean") {
+      if (args?.confirm) {
+        cleaned = true;
+        return {};
+      }
+      return {
+        dry_run: true,
+        items: [
+          {
+            path: entry.path,
+            bytes: 4096,
+            rule: entry.reason,
+            protected: false,
+            confirm: "token",
+          },
+        ],
+      };
+    }
+    return {};
+  });
+  start(call);
+  await openProject();
+  expect(
+    screen
+      .getByRole("button", { name: /expired.*Eligible/ })
+      .getAttribute("aria-expanded"),
+  ).toBe("true");
+  fireEvent.click(screen.getByRole("button", { name: "Preview cleanup" }));
+  fireEvent.click(
+    within(await screen.findByRole("dialog")).getByRole("button", {
+      name: "Move to Trash",
+    }),
+  );
+  const breadcrumb = screen.getByRole("navigation", {
+    name: /Storage hierarchy/,
+  });
+  await waitFor(() =>
+    expect(within(breadcrumb).queryByText("Fixture project")).toBeNull(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "View Trash" }));
+  expect(await screen.findByText("Trash is empty")).toBeTruthy();
+});
+
+test("refreshes an estimate on index change and gives other failures a retry", async () => {
+  const data = report();
+  const call = vi.fn(async (action: string) =>
+    action === "storage.report" ? data.overview : {},
+  );
+  const measure = vi
+    .fn(summarize)
+    .mockRejectedValueOnce({ code: "index_changed", message: "Index shifted" })
+    .mockRejectedValueOnce({
+      code: "unavailable",
+      message: "Worker request stalled",
+    });
+  start(call, measure);
+  expect(await screen.findByText("Calculating…")).toBeTruthy();
+  expect(
+    await screen.findByText("Worker request stalled", {}, { timeout: 3000 }),
+  ).toBeTruthy();
+  expect(screen.queryByText("Index shifted")).toBeNull();
+  expect(
+    call.mock.calls.filter(([action]) => action === "storage.report").length,
+  ).toBeGreaterThan(1);
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("1 eligible for cleanup")).toBeTruthy();
 });

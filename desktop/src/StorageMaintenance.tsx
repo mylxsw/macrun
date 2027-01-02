@@ -159,10 +159,13 @@ export function Trash({
       {!page.items.length ? (
         <Feedback>{tr("回收站为空")}</Feedback>
       ) : (
-        <div className="storage-ledger">
+        <div className="storage-ledger storage-trash-ledger">
           <div className="storage-ledger-head">
             <span>{tr("原位置")}</span>
             <span>{tr("预计释放空间")}</span>
+            <span className="storage-trash-action-spacer" aria-hidden>
+              {tr("storage.restore::恢复")}
+            </span>
           </div>
           {page.items.map((item) => (
             <div className="storage-row" key={item.id}>
@@ -266,7 +269,11 @@ export function Audit({
                   {reasonLabel(entry.rule)}
                 </b>
                 <small>
-                  {date(entry.at)} · {entry.actor} ·{" "}
+                  {date(entry.at)} ·{" "}
+                  {entry.actor === "worker_control"
+                    ? tr("本机执行器")
+                    : entry.actor}{" "}
+                  ·{" "}
                   {{
                     succeeded: tr("成功"),
                     failed: tr("失败"),
@@ -277,8 +284,14 @@ export function Audit({
                 {entry.detail && <small>{entry.detail}</small>}
               </span>
               <span className="storage-usage">
-                <strong>{bytes(entry.reclaimed_bytes)}</strong>
-                <small>{tr("{0} 涉及", bytes(entry.bytes))}</small>
+                {entry.reclaimed_bytes > 0 ? (
+                  <strong>{bytes(entry.reclaimed_bytes)}</strong>
+                ) : (
+                  <small>—</small>
+                )}
+                {entry.bytes > 0 && (
+                  <small>{tr("{0} 涉及", bytes(entry.bytes))}</small>
+                )}
               </span>
             </div>
           ))}
@@ -356,11 +369,18 @@ export function PolicySettings({
               title: tr("保存存储策略"),
               verb: tr("保存"),
               body: (
-                <p>
-                  {update.allow_request_replay === true
-                    ? tr("去重记录到期后，同一请求可能再次执行。")
-                    : tr("保存后执行器将按新阈值检查到期条目。")}
-                </p>
+                <>
+                  <p>
+                    {(update.automatic ?? policy.automatic)
+                      ? tr(
+                          "开启自动维护后，符合策略的到期条目会自动移入回收站。",
+                        )
+                      : tr("保存后执行器将按新阈值检查到期条目。")}
+                  </p>
+                  {update.allow_request_replay === true && (
+                    <p>{tr("去重记录到期后，同一请求可能再次执行。")}</p>
+                  )}
+                </>
               ),
               run: async () => {
                 await call("storage.policy", { policy: update });

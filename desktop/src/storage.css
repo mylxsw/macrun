@@ -3,16 +3,22 @@
   margin-inline: auto;
   padding: 12px 30px 36px;
   --storage-managed: #657ec7;
+  --storage-active-text: #38559c;
+  --storage-eligible-text: #216343;
   --storage-unmanaged: #aa7847;
   --storage-external: #8c929b;
   --storage-caution: #8c551c;
+  --storage-control: #fff;
 }
 @media (prefers-color-scheme: dark) {
   .storage-page {
     --storage-managed: #91a9ef;
+    --storage-active-text: #a5bafb;
+    --storage-eligible-text: #99d7b4;
     --storage-unmanaged: #d2a26f;
     --storage-external: #9299a4;
     --storage-caution: #e2ac74;
+    --storage-control: #20201e;
   }
 }
 .storage-heading,
@@ -108,6 +114,22 @@
 .storage-trend-range {
   color: var(--muted);
   overflow-wrap: anywhere;
+}
+.storage-metric-link {
+  justify-self: start;
+  text-align: start;
+}
+.storage-metric-link strong {
+  color: inherit;
+}
+.storage-metrics .link:not(.storage-metric-link) {
+  justify-self: start;
+}
+.storage-muted {
+  color: var(--muted);
+}
+.storage-row .storage-recoverable {
+  color: var(--storage-eligible-text);
 }
 .storage-segments {
   display: flex;
@@ -225,7 +247,10 @@
   margin-right: 2px;
 }
 .storage-chip.active {
-  color: var(--storage-managed);
+  color: var(--storage-active-text);
+}
+.storage-chip.cleanable {
+  color: var(--storage-eligible-text);
 }
 .storage-caution,
 .storage-chip.held,
@@ -246,8 +271,34 @@
   flex: 1 1 230px;
   color: var(--muted);
 }
+.storage-filters input[type="search"],
 .storage-filters select {
+  appearance: none;
+  box-sizing: border-box;
+  height: 32px;
+  padding-block: 0;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background-color: var(--storage-control);
+  color: inherit;
+}
+.storage-filters input[type="search"] {
+  padding-inline: 8px;
+}
+.storage-select {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.storage-select select {
   width: auto;
+  padding-inline-end: 28px;
+}
+.storage-select svg {
+  position: absolute;
+  inset-inline-end: 8px;
+  color: var(--muted);
+  pointer-events: none;
 }
 .storage-search input::-webkit-search-decoration {
   display: none;
@@ -387,4 +438,17 @@
   .storage-ledger-head {
     grid-template-columns: minmax(0, 1fr) minmax(90px, max-content) 46px;
   }
+}
+
+.storage-trash-ledger .storage-row,
+.storage-trash-ledger .storage-ledger-head {
+  grid-template-columns: minmax(0, 1fr) max-content max-content;
+}
+.storage-trash-ledger .storage-row button {
+  white-space: nowrap;
+}
+
+.storage-trash-action-spacer {
+  visibility: hidden;
+  padding-inline: 12px;
 }

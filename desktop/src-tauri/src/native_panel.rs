@@ -95,7 +95,11 @@ pub fn update(app: &tauri::AppHandle, snapshot: &Value) {
         .get()
         .map(|p| p.lock().unwrap().clone())
         .unwrap_or_default();
-    let model = presentation(snapshot, pending, error);
+    let mut model = presentation(snapshot, pending, error);
+    model["storage"] = json!(crate::panel_model::storage_label(
+        snapshot.is_object(),
+        app.state::<crate::storage::TrayInventory>().summary(),
+    ));
     let Ok(wire) = CString::new(model.to_string()) else {
         return;
     };

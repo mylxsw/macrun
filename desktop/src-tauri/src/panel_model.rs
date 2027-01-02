@@ -395,6 +395,21 @@ fn storage_bytes(bytes: u64) -> String {
     unreachable!()
 }
 
+pub fn storage_label(available: bool, summary: Option<crate::storage::Summary>) -> String {
+    match (available, summary) {
+        (true, Some(summary)) => crate::tr_format(
+            "{0} 占用 · {1} 可回收 · {2} 项可清理",
+            &[
+                storage_bytes(summary.used),
+                storage_bytes(summary.recoverable),
+                summary.cleanable_entries.to_string(),
+            ],
+        ),
+        (true, None) => tr("正在统计存储…").to_owned(),
+        (false, _) => tr("查看存储").to_owned(),
+    }
+}
+
 pub fn presentation(v: &Value, pending: Vec<String>, error: String, now: u64) -> Value {
     let available = !v.is_null();
     let tasks: Vec<&Value> = v["tasks"]
@@ -708,14 +723,6 @@ pub fn presentation(v: &Value, pending: Vec<String>, error: String, now: u64) ->
     "退出 Macrun":tr("退出 Macrun"),
     "正在请求执行器…":tr("正在请求执行器…"),
     "Macrun · 快捷面板":tr("Macrun · 快捷面板")}),
-        "storage": match v["storage_inventory"]["used"].as_u64() {
-            Some(used) => crate::tr_format("{0} 占用 · {1} 可回收 · {2} 待回收", &[
-                storage_bytes(used),
-                storage_bytes(v["storage_inventory"]["recoverable"].as_u64().unwrap_or(0)),
-                v["storage_inventory"]["pending"].to_string(),
-            ]),
-            None => tr("查看存储").to_owned(),
-        },
         "tone": tone,
         "title": title,
         "subtitle": subtitle,

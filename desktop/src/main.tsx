@@ -930,7 +930,7 @@ function App() {
           )}
           <section className="tray-section">
             <button className="tray-storage" onClick={() => jump("storage")}>
-              {trayStorageLabel(snapshot?.storage_inventory)}
+              {trayStorageLabel(snapshot?.storage_inventory, !!snapshot)}
               <ChevronRight size={14} aria-hidden />
             </button>
           </section>

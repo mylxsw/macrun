@@ -1,4 +1,4 @@
-import { ChevronRight, Search } from "lucide-react";
+import { ChevronDown, ChevronRight, Search } from "lucide-react";
 import { useDeferredValue, useEffect, useMemo, useState } from "react";
 import { tr } from "./i18n.mjs";
 import { bytes } from "./Performance";
@@ -121,10 +121,14 @@ export function MachineSummary({
   machine,
   totals,
   policy,
+  openRecoverable,
+  retryTotals,
 }: {
   machine: Machine;
   totals: Resource<Totals>;
   policy?: Policy;
+  openRecoverable?: () => void;
+  retryTotals: () => void;
 }) {
   const roots = machine.roots.filter((root) => root.disk);
   const pressure = roots.some((root) => isPressure(root.disk, policy));
@@ -153,14 +157,30 @@ export function MachineSummary({
         </div>
         <div>
           <span>{tr("可回收估算")}</span>
-          <strong>
-            {totals.value ? bytes(totals.value.recoverable) : "—"}
-          </strong>
+          {openRecoverable && totals.value ? (
+            <button
+              className="storage-metric-link link"
+              onClick={openRecoverable}
+              aria-label={tr("查看可清理条目")}
+            >
+              <strong>{bytes(totals.value.recoverable)}</strong>
+              <ChevronRight size={16} aria-hidden />
+            </button>
+          ) : (
+            <strong>
+              {totals.value ? bytes(totals.value.recoverable) : "—"}
+            </strong>
+          )}
           <small>
             {totals.value
-              ? tr("{0} 项待回收", count(totals.value.pending))
+              ? tr("{0} 项可清理", count(totals.value.cleanable_entries))
               : totals.error || tr("正在计算…")}
           </small>
+          {totals.error && (
+            <button className="link" onClick={retryTotals}>
+              {tr("重试")}
+            </button>
+          )}
         </div>
         <div>
           <span>{tr("最少磁盘剩余")}</span>
@@ -240,6 +260,7 @@ export function RootEntries({
   setGroup,
   prepare,
   busy,
+  initialSort,
 }: {
   machine: Machine;
   root: Root;
@@ -252,16 +273,17 @@ export function RootEntries({
     action: "clean" | "adopt" | "release" | "pin",
   ) => void;
   busy: boolean;
+  initialSort: "physical" | "recoverable";
 }) {
   const [result, setResult] = useState<Resource<Group[]>>({});
   const [query, search] = useState("");
   const [category, setCategory] = useState<Category | "all">("all");
-  const [sort, setSort] = useState<"physical" | "recoverable">("physical");
+  const [sort, setSort] = useState<"physical" | "recoverable">(initialSort);
   const [page, setPage] = useState(0);
-  const [entryPath, setEntryPath] = useState("");
+  const [entryPath, setEntryPath] = useState<string>();
   useEffect(() => {
     setPage(0);
-    setEntryPath("");
+    setEntryPath(undefined);
   }, [group]);
   const [retry, setRetry] = useState(0);
   const deferred = useDeferredValue(query);
@@ -293,7 +315,12 @@ export function RootEntries({
     () => sortGroups(result.value ?? [], category, deferred, sort),
     [result.value, category, deferred, sort],
   );
-  const chosen = groups.find((item) => groupKey(item) === group);
+  const selectedExists = result.value?.some((item) => groupKey(item) === group);
+  const visibleGroup = selectedExists === false ? "" : group;
+  useEffect(() => {
+    if (group && selectedExists === false) setGroup("");
+  }, [group, selectedExists, setGroup]);
+  const chosen = groups.find((item) => groupKey(item) === visibleGroup);
   const entries = useMemo(
     () =>
       [...(chosen?.entries ?? [])].sort((a, b) => {
@@ -306,12 +333,12 @@ export function RootEntries({
       }),
     [chosen, sort],
   );
-  const total = group ? entries.length : groups.length;
+  const total = visibleGroup ? entries.length : groups.length;
   const current = Math.min(page, Math.max(0, Math.ceil(total / pageSize) - 1));
   const start = current * pageSize;
   const reset = () => {
     setPage(0);
-    setEntryPath("");
+    setEntryPath(undefined);
   };
   return (
     <>
@@ -329,34 +356,53 @@ export function RootEntries({
             }}
           />
         </label>
-        <select
-          aria-label={tr("分类")}
-          value={category}
-          onChange={(event) => {
-            setCategory(event.target.value as typeof category);
-            reset();
-          }}
-        >
-          <option value="all">{tr("全部分类")}</option>
-          {categories.map((key) => (
-            <option key={key} value={key}>
-              {categoryLabel(key)}
-            </option>
-          ))}
-        </select>
-        <select
-          aria-label={tr("排序")}
-          value={sort}
-          onChange={(event) => {
-            setSort(event.target.value as typeof sort);
-            reset();
-          }}
-        >
-          <option value="physical">{tr("按物理占用")}</option>
-          <option value="recoverable">{tr("按可回收量")}</option>
-        </select>
+        <span className="storage-select">
+          <select
+            aria-label={tr("分类")}
+            value={category}
+            onChange={(event) => {
+              setCategory(event.target.value as typeof category);
+              reset();
+            }}
+          >
+            <option value="all">{tr("全部分类")}</option>
+            {categories.map((key) => (
+              <option key={key} value={key}>
+                {categoryLabel(key)}
+              </option>
+            ))}
+          </select>
+          <ChevronDown size={13} aria-hidden />
+        </span>
+        <span className="storage-select">
+          <select
+            aria-label={tr("排序")}
+            value={sort}
+            onChange={(event) => {
+              setSort(event.target.value as typeof sort);
+              reset();
+            }}
+          >
+            <option value="physical">{tr("按物理占用")}</option>
+            <option value="recoverable">{tr("按可回收量")}</option>
+          </select>
+          <ChevronDown size={13} aria-hidden />
+        </span>
       </div>
-      {(!root.complete || root.omitted_entries > 0) && (
+      {root.skipped_active > 0 && (
+        <p className="storage-muted">
+          {root.skipped_active === 1
+            ? tr(
+                "storage.single-directory::{0} 个使用中的目录未计入",
+                count(root.skipped_active),
+              )
+            : tr("{0} 个使用中的目录未计入", count(root.skipped_active))}
+        </p>
+      )}
+      {(root.errors > 0 ||
+        root.omitted_entries > 0 ||
+        root.skipped_mounts > 0 ||
+        (!root.complete && !root.skipped_active)) && (
         <p className="storage-caution">
           {tr("此根目录的报告不完整，部分占用可能尚未计入。")}
         </p>
@@ -376,10 +422,10 @@ export function RootEntries({
         <>
           <div className="storage-ledger">
             <div className="storage-ledger-head">
-              <span>{group ? tr("条目") : tr("项目或工作区")}</span>
+              <span>{visibleGroup ? tr("条目") : tr("项目或工作区")}</span>
               <span>{tr("大小")}</span>
             </div>
-            {!group
+            {!visibleGroup
               ? groups.slice(start, start + pageSize).map((item) => (
                   <button
                     className="storage-row storage-jump"
@@ -392,11 +438,17 @@ export function RootEntries({
                     <span>
                       <b>{groupLabel(item)}</b>
                       <small>
-                        {tr(
-                          "{0} 个条目 · {1} 可回收",
-                          count(item.entries.length),
-                          bytes(item.recoverable),
-                        )}
+                        {item.entries.length === 1
+                          ? tr(
+                              "storage.single-entry::{0} 个条目 · {1} 可回收",
+                              count(item.entries.length),
+                              bytes(item.recoverable),
+                            )
+                          : tr(
+                              "{0} 个条目 · {1} 可回收",
+                              count(item.entries.length),
+                              bytes(item.recoverable),
+                            )}
                       </small>
                     </span>
                     <strong>{bytes(item.physical)}</strong>
@@ -404,7 +456,12 @@ export function RootEntries({
                   </button>
                 ))
               : entries.slice(start, start + pageSize).map((entry) => {
-                  const open = entryPath === entry.path;
+                  const open =
+                    entryPath === entry.path ||
+                    (entryPath === undefined && chosen?.entries.length === 1);
+                  const badge = isRecoverable(entry)
+                    ? "cleanable"
+                    : entry.state;
                   const actions = entryActions(entry, root);
                   return (
                     <div className="storage-entry" key={entry.path}>
@@ -416,15 +473,19 @@ export function RootEntries({
                         <span>
                           <b>{pathName(entry.path)}</b>
                           <small>
-                            <span className={`storage-chip ${entry.state}`}>
-                              {stateLabel(entry.state)}
+                            <span className={`storage-chip ${badge}`}>
+                              {stateLabel(badge)}
                             </span>{" "}
                             {categoryLabel(entry.category)} ·{" "}
                             {reasonLabel(entry.reason)}
                           </small>
                         </span>
-                        <UsageText usage={entry} />
-                        <ChevronRight size={15} aria-hidden />
+                        <UsageText usage={entry} complete={entry.complete} />
+                        {open ? (
+                          <ChevronDown size={15} aria-hidden />
+                        ) : (
+                          <ChevronRight size={15} aria-hidden />
+                        )}
                       </button>
                       {open && (
                         <div className="storage-entry-details">

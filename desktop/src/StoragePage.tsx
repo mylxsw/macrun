@@ -10,6 +10,7 @@ import {
   ConfirmDialog,
   count,
   date,
+  indexAge,
   Feedback,
   UsageText,
   useResource,
@@ -71,11 +72,21 @@ export function StoragePage({
   const [scanBusy, setScanBusy] = useState(false);
   const [machineId, setMachineId] = useState("");
   const [rootPath, setRootPath] = useState("");
+  const [rootSort, setRootSort] = useState<"physical" | "recoverable">(
+    "physical",
+  );
   const [group, setGroup] = useState("");
   const [revision, setRevision] = useState(0);
+  const [reportRefresh, setReportRefresh] = useState(0);
+  const scanAfterCleanup = useRef<
+    { index: number; deadline: number } | undefined
+  >(undefined);
   const [confirmation, setConfirmation] = useState<Confirm | null>(null);
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
+  const [notice, setNotice] = useState<{
+    label: string;
+    trash?: boolean;
+  } | null>(null);
   const [preparing, setPreparing] = useState(false);
   const pending = useRef(false);
   const data = report.source === socket ? report.value : undefined;
@@ -108,7 +119,17 @@ export function StoragePage({
           throw Error(tr("存储报告不可用"));
         if (canceled) return;
         setReport({ source: socket, value });
+        const pendingScan = scanAfterCleanup.current;
         if (
+          pendingScan &&
+          !socket &&
+          (Date.now() > pendingScan.deadline ||
+            value.machines[0]?.index.indexed_at !== pendingScan.index)
+        ) {
+          scanAfterCleanup.current = undefined;
+        }
+        if (
+          (!socket && scanAfterCleanup.current) ||
           value.machines.some(
             (item) =>
               item.scan.running ||
@@ -128,7 +149,7 @@ export function StoragePage({
       canceled = true;
       clearTimeout(timer);
     };
-  }, [tab, socket, call, revision]);
+  }, [tab, socket, call, revision, reportRefresh]);
 
   const selections = JSON.stringify(
     machines.map((item) => [
@@ -145,28 +166,49 @@ export function StoragePage({
     let canceled = false;
     const selected: [string, string | null, number | null][] =
       JSON.parse(selections);
+    const retries = new Set<ReturnType<typeof setTimeout>>();
+    const loadOne = async (
+      key: string,
+      client: string | null,
+      indexedAt: number,
+    ): Promise<void> => {
+      if (canceled) return;
+      const id = JSON.stringify([socket, key, indexedAt, revision]);
+      const refreshGeneration = () => {
+        setReportRefresh((value) => value + 1);
+        const retry = setTimeout(() => {
+          retries.delete(retry);
+          void loadOne(key, client, indexedAt);
+        }, 1_500);
+        retries.add(retry);
+      };
+      try {
+        const value = await summarize(socket, client ?? undefined);
+        if (canceled) return;
+        if (value.indexed_at !== indexedAt) refreshGeneration();
+        else setSummaries((prior) => ({ ...prior, [id]: { value } }));
+      } catch (failure) {
+        if (canceled) return;
+        const rejection = failure as { code?: string; message?: string } | null;
+        if (rejection?.code === "index_changed") refreshGeneration();
+        else
+          setSummaries((prior) => ({
+            ...prior,
+            [id]: { error: rejection?.message || String(failure) },
+          }));
+      }
+    };
     const load = async () => {
       for (const [key, client, indexedAt] of selected) {
         if (canceled) return;
-        if (indexedAt === null) continue;
-        const id = JSON.stringify([socket, key, indexedAt, revision]);
-        try {
-          const value = await summarize(socket, client ?? undefined);
-          if (!canceled)
-            setSummaries((prior) => ({ ...prior, [id]: { value } }));
-        } catch (failure) {
-          if (!canceled)
-            setSummaries((prior) => ({
-              ...prior,
-              [id]: { error: String(failure) },
-            }));
-        }
+        if (indexedAt !== null) await loadOne(key, client, indexedAt);
       }
     };
     setSummaries({});
     void load();
     return () => {
       canceled = true;
+      retries.forEach(clearTimeout);
     };
   }, [selections, socket, tab, summarize, revision]);
   const totalsFor = (item: Machine) =>
@@ -179,11 +221,27 @@ export function StoragePage({
       ])
     ] ?? {};
 
+  const retryTotals = () => setRevision((value) => value + 1);
+  const selectRoot = (
+    path: string,
+    sort: "physical" | "recoverable" = "physical",
+  ) => {
+    setRootPath(path);
+    setRootSort(sort);
+    setGroup("");
+  };
+  const machineTotals = machine ? totalsFor(machine) : {};
+  const recoverableRoot = Object.entries(machineTotals.value?.roots ?? {})
+    .filter(([path]) => machine?.roots.some((item) => item.path === path))
+    .reduce<[string, number] | undefined>(
+      (largest, item) => (!largest || item[1] > largest[1] ? item : largest),
+      undefined,
+    );
   const prepare: Prepare = async (load) => {
     if (pending.current) return;
     pending.current = true;
     setError("");
-    setNotice("");
+    setNotice(null);
     setPreparing(true);
     try {
       setConfirmation(await load());
@@ -233,6 +291,7 @@ export function StoragePage({
               </p>
             </>
           ),
+          movedToTrash: !!args,
           run: args ? () => call("storage.clean", args) : undefined,
         };
       }
@@ -276,11 +335,11 @@ export function StoragePage({
     setRootPath("");
     setGroup("");
     setError("");
-    setNotice("");
+    setNotice(null);
   };
   const changeTab = (next: Tab) => {
     setError("");
-    setNotice("");
+    setNotice(null);
     setTab(next);
   };
   return (
@@ -311,11 +370,11 @@ export function StoragePage({
             }
             onClick={async () => {
               setError("");
-              setNotice("");
+              setNotice(null);
               setScanBusy(true);
               try {
                 await call("storage.scan", { limit: 0 }, socket);
-                setNotice(tr("已请求重新扫描"));
+                setNotice({ label: tr("已请求重新扫描") });
                 setRevision((value) => value + 1);
               } catch (failure) {
                 setError(String(failure));
@@ -344,7 +403,14 @@ export function StoragePage({
 
       {error && <Feedback error>{error}</Feedback>}
       {(notice || preparing) && (
-        <Feedback>{preparing ? tr("正在准备操作…") : notice}</Feedback>
+        <Feedback>
+          {preparing ? tr("正在准备操作…") : notice?.label}
+          {notice?.trash && (
+            <button className="link" onClick={() => changeTab("trash")}>
+              {tr("查看回收站")}
+            </button>
+          )}
+        </Feedback>
       )}
       {tab === "overview" && (
         <>
@@ -368,8 +434,8 @@ export function StoragePage({
               </button>
             </div>
             {machine?.index.indexed_at != null && (
-              <small>
-                {tr("索引更新于 {0}", date(machine.index.indexed_at))}
+              <small title={date(machine.index.indexed_at)}>
+                {indexAge(machine.index.indexed_at)}
               </small>
             )}
           </div>
@@ -437,40 +503,51 @@ export function StoragePage({
               {machines.map((item) => {
                 const totals = totalsFor(item);
                 return (
-                  <button
-                    className="storage-row storage-jump"
-                    key={machineKey(item)}
-                    onClick={() => {
-                      setMachineId(machineKey(item));
-                      setRootPath("");
-                      setGroup("");
-                    }}
-                  >
-                    <span>
-                      <b>{item.name}</b>
-                      <small>
-                        {item.role === "server" ? tr("服务器") : tr("执行器")}{" "}
-                        {item.client_id ?? ""}
-                      </small>
-                      <small>
-                        {totals.value
-                          ? tr("{0} 可回收", bytes(totals.value.recoverable))
-                          : totals.error || tr("正在计算…")}
-                      </small>
-                    </span>
-                    <strong>
-                      {item.index.indexed_at == null
-                        ? "—"
-                        : bytes(
-                            categories.reduce(
-                              (sum, key) =>
-                                sum + item.categories[key].physical_bytes,
-                              0,
-                            ),
-                          )}
-                    </strong>
-                    <ChevronRight size={15} aria-hidden />
-                  </button>
+                  <div key={machineKey(item)}>
+                    <button
+                      className="storage-row storage-jump"
+                      onClick={() => {
+                        setMachineId(machineKey(item));
+                        setRootPath("");
+                        setGroup("");
+                      }}
+                    >
+                      <span>
+                        <b>{item.name}</b>
+                        <small>
+                          {item.role === "server" ? tr("服务器") : tr("执行器")}{" "}
+                          {item.client_id ?? ""}
+                        </small>
+                        <small>
+                          {totals.value
+                            ? tr("{0} 可回收", bytes(totals.value.recoverable))
+                            : item.index.indexed_at == null
+                              ? tr("等待首次索引完成")
+                              : totals.error
+                                ? tr("暂时无法计算")
+                                : tr("正在计算…")}
+                        </small>
+                      </span>
+                      <strong>
+                        {item.index.indexed_at == null
+                          ? "—"
+                          : bytes(
+                              categories.reduce(
+                                (sum, key) =>
+                                  sum + item.categories[key].physical_bytes,
+                                0,
+                              ),
+                            )}
+                      </strong>
+                      <ChevronRight size={15} aria-hidden />
+                    </button>
+                    {totals.error && (
+                      <Feedback error>
+                        {totals.error}{" "}
+                        <button onClick={retryTotals}>{tr("重试")}</button>
+                      </Feedback>
+                    )}
+                  </div>
                 );
               })}
             </div>
@@ -479,17 +556,20 @@ export function StoragePage({
             <>
               <nav className="storage-breadcrumb" aria-label={tr("存储层级")}>
                 {remote && (
-                  <button
-                    className="link"
-                    disabled={busy}
-                    onClick={() => {
-                      setMachineId("");
-                      setRootPath("");
-                      setGroup("");
-                    }}
-                  >
-                    {tr("所有机器")}
-                  </button>
+                  <>
+                    <button
+                      className="link"
+                      disabled={busy}
+                      onClick={() => {
+                        setMachineId("");
+                        setRootPath("");
+                        setGroup("");
+                      }}
+                    >
+                      {tr("所有机器")}
+                    </button>
+                    <ChevronRight size={14} aria-hidden />
+                  </>
                 )}
                 <button
                   className="link"
@@ -545,7 +625,13 @@ export function StoragePage({
                 <>
                   <MachineSummary
                     machine={machine}
-                    totals={totalsFor(machine)}
+                    totals={machineTotals}
+                    openRecoverable={
+                      !busy && recoverableRoot
+                        ? () => selectRoot(recoverableRoot[0], "recoverable")
+                        : undefined
+                    }
+                    retryTotals={retryTotals}
                     policy={socket ? undefined : policy.value?.policy}
                   />
                   {!machine.roots.length ? (
@@ -566,14 +652,19 @@ export function StoragePage({
                             className="storage-row storage-jump"
                             key={item.path}
                             disabled={busy}
-                            onClick={() => {
-                              setRootPath(item.path);
-                              setGroup("");
-                            }}
+                            onClick={() => selectRoot(item.path)}
                           >
                             <span>
                               <b>{rootLabel(item.role)}</b>
                               <small>{item.path}</small>
+                              {!!machineTotals.value?.roots[item.path] && (
+                                <small className="storage-recoverable">
+                                  {tr(
+                                    "{0} 可回收",
+                                    bytes(machineTotals.value.roots[item.path]),
+                                  )}
+                                </small>
+                              )}
                               {item.disk && (
                                 <small>
                                   {tr(
@@ -605,6 +696,7 @@ export function StoragePage({
                   group={group}
                   setGroup={setGroup}
                   prepare={entryAction}
+                  initialSort={rootSort}
                   busy={busy}
                 />
               )}
@@ -636,7 +728,20 @@ export function StoragePage({
           close={() => setConfirmation(null)}
           success={() => {
             setConfirmation(null);
-            setNotice(tr("操作已完成"));
+            if (
+              confirmation.movedToTrash &&
+              machine?.index.indexed_at != null
+            ) {
+              scanAfterCleanup.current = {
+                index: machine.index.indexed_at,
+                deadline: Date.now() + 30_000,
+              };
+            }
+            setNotice(
+              confirmation.movedToTrash
+                ? { label: tr("已移入回收站"), trash: true }
+                : { label: tr("操作已完成") },
+            );
             setRevision((value) => value + 1);
           }}
         />

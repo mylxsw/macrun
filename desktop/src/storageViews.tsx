@@ -7,6 +7,20 @@ export const pageSize = 40;
 export const date = (time: number | null) =>
   time == null ? "—" : new Date(time).toLocaleString(getLocale());
 export const count = (value: number) => value.toLocaleString(getLocale());
+export function indexAge(time: number) {
+  const minutes = Math.max(0, Math.floor((Date.now() - time) / 60_000));
+  if (minutes === 0) return tr("刚刚更新");
+  const relative = new Intl.RelativeTimeFormat(getLocale(), {
+    numeric: "always",
+  });
+  const age =
+    minutes < 60
+      ? relative.format(-minutes, "minute")
+      : minutes < 1440
+        ? relative.format(-Math.floor(minutes / 60), "hour")
+        : relative.format(-Math.floor(minutes / 1440), "day");
+  return tr("{0}更新", age);
+}
 
 export type Resource<T> = { value?: T; error?: string };
 export function useResource<T>(
@@ -53,16 +67,41 @@ export function Feedback({
   );
 }
 
-export function UsageText({ usage }: { usage: Usage }) {
+export function UsageText({
+  usage,
+  complete = true,
+}: {
+  usage: Usage;
+  complete?: boolean;
+}) {
+  const measured =
+    usage.physical_bytes || usage.logical_bytes || usage.file_count;
+  if (!complete && !measured)
+    return <small className="storage-usage">{tr("未统计")}</small>;
+  const size = bytes(usage.physical_bytes);
+  const files = count(usage.file_count);
+  const logical = bytes(usage.logical_bytes);
   return (
     <span className="storage-usage">
-      <strong>{bytes(usage.physical_bytes)}</strong>
+      <strong>
+        {complete
+          ? size
+          : usage.physical_bytes > 0
+            ? tr("至少 {0}", size)
+            : tr("未统计")}
+      </strong>
       <small>
-        {tr(
-          "{0} 逻辑 · {1} 个文件",
-          bytes(usage.logical_bytes),
-          count(usage.file_count),
-        )}
+        {complete
+          ? usage.file_count === 1
+            ? tr("storage.single-file::{0} 逻辑 · {1} 个文件", logical, files)
+            : tr("{0} 逻辑 · {1} 个文件", logical, files)
+          : usage.file_count === 1
+            ? tr(
+                "storage.single-file::已统计 {0} 逻辑 · {1} 个文件",
+                logical,
+                files,
+              )
+            : tr("已统计 {0} 逻辑 · {1} 个文件", logical, files)}
       </small>
     </span>
   );
@@ -94,6 +133,7 @@ export type Confirm = {
   title: string;
   verb: string;
   body: ReactNode;
+  movedToTrash?: boolean;
   run?: () => Promise<unknown>;
   danger?: boolean;
 };
