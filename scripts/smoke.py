@@ -4,7 +4,7 @@ import base64,json,os,pathlib,socket,subprocess,sys,tempfile,time,uuid
 import sqlite3,struct
 binary=pathlib.Path(sys.argv[1] if len(sys.argv)>1 else 'target/debug/macrun').resolve()
 fixture=pathlib.Path('tests/fixtures/mcp.py').resolve()
-root=pathlib.Path(tempfile.mkdtemp(prefix='macrun-generic-',dir='/tmp')).resolve()
+root=pathlib.Path(tempfile.mkdtemp(prefix='macrun-generic-',dir=os.environ.get('MACRUN_SMOKE_TMPDIR','/tmp'))).resolve()
 source=root/'source';source.mkdir();allowed=root.resolve()/'allowed work';mirror=allowed/'mirror';server=root/'server';worker=root/'worker'
 sock=str(root/'cli.sock')
 control_sock=str(root/'control.sock')
@@ -260,6 +260,8 @@ try:
  expired_host=pathlib.Path(cli('scratch'))
  expired_worker=pathlib.Path(cli('scratch','--worker'))
  kept_worker=pathlib.Path(cli('scratch','--worker','--keep'))
+ (expired_host/'output').write_text('server scratch')
+ (expired_worker/'output').write_text('worker scratch')
  (kept_worker/'uncollected').write_text('keep')
  age(expired_host);age(expired_worker.parent);age(kept_worker.parent)
  isolated=call('exec.start',command='echo started; sleep 60; echo should-not-run >> restart-count',keep_workspace=True)
@@ -280,11 +282,30 @@ try:
   time.sleep(.1)
  else:raise AssertionError('restart did not mark unknown')
  assert not (running_dir/'restart-count').exists() and running_dir.is_dir()
- assert not expired_worker.exists() and not expired_host.exists()
  assert (kept_worker/'uncollected').read_text()=='keep'
  assert journal.exists(), 'first recovery must retain evidence of the interrupted process tree'
  cli('scratch','--worker','--remove',str(running_dir),ok=False)
  assert running_dir.is_dir()
+ # Recovery can finish before the asynchronous inventory and maintenance
+ # passes. Give the next minute tick time to move the expired entries.
+ expired_paths=(expired_host,expired_worker.parent)
+ deadline=time.monotonic()+90
+ while any(path.exists() for path in expired_paths):
+  assert time.monotonic()<deadline, f'expired scratch still present: {[str(path) for path in expired_paths if path.exists()]}'
+  time.sleep(.2)
+ for path,payload,text,flags,socket_path in (
+  (expired_host,expired_host,'server scratch',(),sock),
+  (expired_worker.parent,expired_worker,'worker scratch',('--local',),control_sock),
+ ):
+  storage=[str(binary),'--socket',socket_path,'storage']
+  trash=json.loads(subprocess.check_output([*storage,'trash',*flags],timeout=45))
+  assert not trash['errors'], trash['errors']
+  matches=[item for item in trash['items'] if item['path']==str(path)]
+  assert len(matches)==1 and matches[0]['rule']=='scratch_expired', matches
+  restored=json.loads(subprocess.check_output([*storage,'restore',matches[0]['id'],*flags],timeout=45))
+  assert restored['result']=='restored' and (payload/'output').read_text()==text
+ assert journal.exists() and running_dir.is_dir() and not (running_dir/'restart-count').exists()
+ assert (kept_worker/'uncollected').read_text()=='keep'
  # Reopen the same worker state after the first recovery signalled the
  # process tree. Only a successful recovery may remove its journal.
  wrk.terminate();wrk.wait(timeout=15);wrk=spawn(wrkargs)
@@ -298,7 +319,7 @@ try:
  else:raise AssertionError('second restart could not verify process-tree cleanup')
  for path in (kept_worker,running_dir):cli('scratch','--worker','--remove',str(path))
  assert not running_dir.exists()
- print('PASS: restart recovery protects unresolved process trees, second restart verifies release, startup expiry and held outputs')
+ print('PASS: restart recovery protects unresolved process trees, second restart verifies release, expired scratch entered trash and restored, held outputs preserved')
 
  # A saved legacy policy cannot override the worker's fixed work directory.
  preserved=control('safety',restrict_paths=False,roots=[str(root)])
