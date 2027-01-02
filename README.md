@@ -221,7 +221,7 @@ macrun download /tmp/report.txt          # creates a managed scratch folder in t
 macrun upload ./input.zip /tmp/input.zip
 ```
 
-One-shot sync without `remote_root` and commands without `cwd` or `workspace_root` use managed Worker workspaces. Read `workspace_root` from sync or `managed_workspace.path` from exec. Use `macrun scratch --worker --keep` to share a temporary folder across steps, or a configured `remote_root` for persistent projects. On the server host, `macrun scratch --run 'COMMAND'` runs in managed scratch and removes its new folder on success. Downloads are confined to the server work directory (default `<data>/work`). Omit `LOCAL` for a fresh scratch path, and add `--keep` to retain it until collection. Unheld scratch expires after 24 idle hours. See [the operations guide](docs/operations.md#server-work-directory).
+One-shot sync without `remote_root` and commands without `cwd` or `workspace_root` use managed Worker workspaces. Read `workspace_root` from sync or `managed_workspace.path` from exec. Use `macrun scratch --worker --keep` to share a temporary folder across steps, or a configured `remote_root` for persistent projects. On the server host, `macrun scratch --run 'COMMAND'` runs in managed scratch and releases its new folder on success by default. Downloads are confined to the server work directory (default `<data>/work`). Omit `LOCAL` for a fresh scratch path. With `--keep`, collect and verify artifacts before the keep expiry deadline, then release the workspace. Unheld scratch normally expires after 24 idle hours. See [the operations guide](docs/operations.md#server-work-directory).
 
 An agent can read a Mac PNG/JPEG using `file_image`. The image must already exist; this tool does not take a screenshot.
 
@@ -245,7 +245,7 @@ Then ask your agent:
 
 The agent discovers the backend's actual tools, calls them, and queries the resulting task. Screenshots come back as image content the agent can inspect. Acknowledging a click is not enough—it should read the new screen to confirm the result.
 
-## Storage inventory
+## Storage inventory and cleanup
 
 ```bash
 macrun storage report
@@ -253,6 +253,12 @@ macrun storage scan
 macrun --client WORKER_ID storage report --limit 0
 macrun storage report --root /absolute/root/from/report --offset 8 --limit 50
 macrun --socket /path/to/worker-control.sock storage report --local
+macrun storage clean /absolute/entry/from/report
+macrun storage clean /absolute/entry/from/report --confirm PREVIEW_VALUE
+macrun storage trash
+macrun storage restore TRASH_ID
+macrun storage audit --limit 25
+macrun storage policy
 ```
 
 By default the server returns its inventory and reports from connected workers.
@@ -285,6 +291,27 @@ entries beyond the index row cap. Check `omitted_entries` and `next_offset`
 when paging. The index stores paths and selected metadata in the service's
 private data directory. Reported cleanup eligibility reflects existing
 retention rules at scan time and is advisory.
+
+Additional watch roots are read-only by default. Explicit operator adoption
+enrolls an eligible directory in the cleanup policy. A confirmed cleanup moves
+eligible data to recoverable trash and records the operation in the audit log.
+Trash expires after seven days by default. Held scratch is marked pending after
+seven idle days and moves to trash after fourteen by default. Collect important
+artifacts and release temporary workspaces promptly. The pressure guard
+stages eligible managed entries when free space drops below 15% or 20 GiB
+by default and reports unmanaged candidates for review. Staging retains
+recoverability. Purging trash frees disk blocks when the filesystem releases
+them.
+
+The worker keeps request tombstones indefinitely by default. Enabling
+`allow_request_replay` opts into the configured TTL (90 days by default, with
+zero for indefinite retention). After a tombstone expires, replaying the
+same request ID may run the request again.
+
+For MCP self-cleanup, create scratch with `workspace_scratch`, then use
+`storage_clean` with the same host and path in the same MCP connection. Omit
+`confirm` to preview, then pass the preview's value after explicit approval.
+See [storage policy, protections and recovery](docs/operations.md#storage-lifecycle).
 
 ## Let your agent install it
 

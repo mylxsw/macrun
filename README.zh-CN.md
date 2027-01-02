@@ -221,7 +221,7 @@ macrun download /tmp/report.txt          # 在服务器端工作目录中创建�
 macrun upload ./input.zip /tmp/input.zip
 ```
 
-未配置 `remote_root` 的一次性同步，以及省略 `cwd` 和 `workspace_root` 的命令，使用 Worker 受管工作区。同步返回 `workspace_root`，命令返回 `managed_workspace.path`。跨上传、同步和构建复用临时目录时用 `macrun scratch --worker --keep`，持久项目使用显式 `remote_root`。Server 上用 `macrun scratch --run 'COMMAND'` 在受管目录解压、审阅或构建，命令成功后回收新建的目录。下载目标位于 Server 工作目录内（默认 `<data>/work`），省略 `LOCAL` 时返回临时文件的绝对路径。需要等收取的产物用 `download --keep` 保留，确认成果后在对应主机侧回收。普通受管目录闲置 24 小时后自动清理。详见[运维手册](docs/operations.md#server-work-directory)。
+未配置 `remote_root` 的一次性同步，以及省略 `cwd` 和 `workspace_root` 的命令，使用 Worker 受管工作区。同步返回 `workspace_root`，命令返回 `managed_workspace.path`。跨上传、同步和构建复用临时目录时用 `macrun scratch --worker --keep`，持久项目使用显式 `remote_root`。Server 上用 `macrun scratch --run 'COMMAND'` 在受管目录解压、审阅或构建，命令成功后默认释放新建的目录。下载目标位于 Server 工作目录内（默认 `<data>/work`），省略 `LOCAL` 时返回临时文件的绝对路径。使用 `download --keep` 时，请在保留期限内取回并验证产物，随后释放工作区。未保留的工作区通常在闲置 24 小时后到期。详见[运维手册](docs/operations.md#server-work-directory)。
 
 Agent 也可以通过 `file_image` 读取 Mac 上的 PNG/JPEG。图片必须已经存在，这个工具本身不负责截图。
 
@@ -245,7 +245,7 @@ CuaDriver 内嵌截图默认等比缩放至宽 ≤1920、高 ≤1080，并使用
 
 Agent 会先发现这个工具实际支持的操作，再调用并查询任务结果。截图以图片内容返回，Agent 可以直接查看。不能只看“点击已发送”，还应读取操作后的画面，确认结果。
 
-## 存储盘点
+## 存储盘点与清理
 
 ```bash
 macrun storage report
@@ -253,6 +253,12 @@ macrun storage scan
 macrun --client WORKER_ID storage report --limit 0
 macrun storage report --root /报告中的绝对路径 --offset 8 --limit 50
 macrun --socket /path/to/worker-control.sock storage report --local
+macrun storage clean /报告中的条目绝对路径
+macrun storage clean /报告中的条目绝对路径 --confirm PREVIEW_VALUE
+macrun storage trash
+macrun storage restore TRASH_ID
+macrun storage audit --limit 25
+macrun storage policy
 ```
 
 默认汇总 server 和已连接的 worker。用 `--client` 选择单台 worker，或用
@@ -279,6 +285,21 @@ watch_roots = ["/path/to/read-only-extra-root"]
 内容。根汇总可包含超出索引条目上限的数据，分页请查看 `omitted_entries`、
 `next_offset`。索引只在服务自己的数据目录写入路径和选定元数据。
 报告中的可清理性反映扫描时的现有保留规则，仅供参考。
+
+额外盘点根默认只读。操作员显式采纳后，符合条件的目录才纳入清理策略。确认后，
+符合条件的数据进入可恢复的回收站，操作写入审计。回收站默认保留 7 天。
+设置 `keep` 的工作区默认在闲置 7 天后标记待回收，14 天后进入回收站。
+请提前取回重要产物，并在使用结束后及时释放临时工作区。磁盘可用空间默认低于
+15% 或 20 GiB 时触发压力守卫。守卫将符合条件的受管条目移入回收站，并报告
+待人工核查的未纳管候选。回收站条目仍可恢复，清空后由文件系统释放空间。
+
+Worker 默认永久保留请求墓碑。启用 `allow_request_replay` 后才按配置期限
+清理（默认 90 天，设为 0 时永久保留）。墓碑到期后，重放同一个请求 ID
+可能重新执行请求。
+
+MCP Agent 用 `workspace_scratch` 创建临时工作区后，可在同一 MCP 连接内用
+`storage_clean` 传入相同的主机和路径。先省略 `confirm` 获取预览，再于
+明确确认后传入预览返回的值。详见[存储策略、保护条件和恢复](docs/operations.md#storage-lifecycle)。
 
 ## 让 Agent 帮你安装
 

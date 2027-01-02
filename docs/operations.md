@@ -138,9 +138,9 @@ Defaults and controls in the private local `safety` policy:
 | `snapshot_retention_days` (task-owned `workspace/` copies) | 1 day | 1, 7, 30 |
 | `storage_limit_gb` (logical task file bytes per server profile) | 10 GiB | 1, 5, 10, 20, 50, 100 |
 
-Existing `safety.json` files pick up these defaults; no migration is needed. Local settings apply to all configured profiles, with a separate budget per profile. The usage display sums all profiles. Cleanup first removes expired execution snapshots, then reclaims the oldest snapshots when over budget, then expires task directories by age or capacity. A task whose snapshot has been reclaimed remains queryable and carries `workspace_expired: true`. Full expiry leaves a small durable deduplication record, so retrying a request ID cannot repeat its effects, even after restarting.
+Existing `safety.json` files pick up these defaults. Local settings apply to all configured profiles, with a separate budget per profile. The usage display sums all profiles. Cleanup stages expired execution snapshots, then the oldest snapshots when over budget, then eligible task directories. A task whose snapshot has been reclaimed remains queryable and carries `workspace_expired: true`. Full expiry writes a durable deduplication record before moving task data to trash. Request IDs remain protected across restarts while their records are retained. See the [tombstone policy](#storage-lifecycle).
 
-This is a soft budget: active tasks, data in use by commands or downloads, unresolved process recovery journals, and results from the past hour are protected. Cleanup retries on later sweeps; protected data can temporarily exceed the budget. Usage and reclaimed bytes are logical file sizes sampled during the sweep, not physical filesystem free space. Malformed or mismatched records are left intact and reported as errors; symlinked task directories are skipped. Inspect ownership/permissions before manually repairing these entries. Partial directory deletion is retried using its durable deduplication record.
+This is a soft budget. Active tasks, data in use by commands or downloads, unresolved process recovery journals, and results from the past hour are protected. Cleanup retries on later sweeps. Usage and reclaimed bytes in the task cleanup summary are logical file sizes sampled during the sweep. Physical capacity depends on when trash is purged. Malformed or mismatched records are left intact and reported as errors. Symlinked task directories are skipped.
 
 Only real UUID-named directories under the worker's `tasks/` with matching terminal records and their tracked snapshots are eligible. Original command working directories, synchronized project roots, mirror metadata, credentials, application/service logs and unrelated files are outside this policy. Keep build-cache and log rotation policies for those locations. Resumable upload staging files keep their existing 24-hour inactivity cutoff and destination lease protection; their task ownership journal remains until cleanup can safely handle the staging files. Sync incoming staging files are checked on subsequent sync, and server sync-job records retain their separate 30-day cleanup. Server-host scratch folders follow the separate policy below.
 
@@ -167,9 +167,9 @@ macrun scratch --run 'probe=$(mktemp "$TMPDIR/probe.XXXXXXXX") && test -f "$prob
 
 Use an explicit template inside `$TMPDIR` when calling `mktemp`. On macOS, the default and `-t` forms can select the system-managed temporary directory. A new folder is removed when its command succeeds. `--keep` leaves it available to collect later. On failure the command prints the retained path. `--in` uses an existing scratch folder and leaves it available.
 
-Omit `LOCAL` in `macrun download REMOTE` to create scratch and print the downloaded file's absolute path. Add `--keep` to hold it until collection. Relative destinations resolve under the server work directory, and absolute paths must be inside it. `--resume` requires an explicit destination. Upload sources may be anywhere the CLI has access. Omit `REMOTE` in `macrun upload LOCAL` to allocate a Worker workspace and print the absolute uploaded path; add `--keep` to retain it until removal.
+Omit `LOCAL` in `macrun download REMOTE` to create scratch and print the downloaded file's absolute path. Relative destinations resolve under the server work directory, and absolute paths must be inside it. `--resume` requires an explicit destination. Upload sources may be anywhere the CLI has access. Omit `REMOTE` in `macrun upload LOCAL` to allocate a worker workspace and print the absolute uploaded path. For either operation, `--keep` uses the retained workspace policy. Take delivery of important artifacts before expiry.
 
-Scratch lives under `<work_directory>/.macrun/scratch/`. Startup and hourly sweeps remove owned folders after 24 idle hours. Uploads, downloads, sync sources and `scratch --run` protect their scratch folders while they use them. Cleanup checks matching ownership records and unlinks nested symlinks without following them. Use a held workspace for several commands and remove it after collection.
+Scratch lives under `<work_directory>/.macrun/scratch/`. Inventory maintenance moves unheld scratch to trash after 24 idle hours under normal disk conditions. Held scratch follows the [keep expiry policy](#storage-lifecycle). Uploads, downloads, sync sources and `scratch --run` protect their scratch folders while they use them. Cleanup checks ownership, leases and directory locks. Collect and verify artifacts, then release your scratch promptly.
 
 ## Macrun work directory
 
@@ -182,9 +182,9 @@ as `project/mirror`. One-shot sync without `remote_root` allocates a worker work
 
 A command without `cwd` or `workspace_root` starts in a new managed worker workspace. The accepted response and task record report it as `managed_workspace.path`. Commands with `workspace_root` start there by default. Explicit relative paths (including `--cwd .` for the shared work root) resolve under `worker.work_directory`. Within the shell, `MACRUN_WORKSPACE` points to the actual execution directory, including on a snapshot. Use relative paths for build outputs and extractions. Managed commands and private snapshots use an isolated child `HOME` and temporary directory within the workspace. Explicit Worker `env.XDG_CACHE_HOME` or tool-specific cache flags can select a shared cache under the allowed work root. Use explicit persistent project directories for tools that rely on the original home environment. A missing working directory fails the command. Route SSH-launched Worker builds through `macrun exec` to use the same workspaces.
 
-When uploads, sync and builds need a path in advance, run `macrun scratch --worker --keep`. Pass its path to upload, `sync --workspace-root`, and `exec --workspace-root`. Collect artifacts and then run `macrun scratch --worker --remove PATH`. For automatic command workspaces, `--output` or `--keep-workspace` holds them until removal. A one-shot sync can request `--keep-workspace` as well. The MCP equivalents are `workspace_scratch`, `sync_start`, and `exec_start`.
+When uploads, sync and builds need a path in advance, run `macrun scratch --worker --keep`. Pass its path to upload, `sync --workspace-root`, and `exec --workspace-root`. Collect artifacts and then run `macrun scratch --worker --remove PATH`. For automatic command workspaces, `--output` or `--keep-workspace` applies the keep expiry policy. A one-shot sync can request `--keep-workspace` as well. MCP clients needing self-cleanup create scratch in advance with `workspace_scratch` and use [`storage_clean`](#agent-storage-tools) to release it.
 
-Worker cleanup runs at startup and hourly. Unheld workspaces expire after 24 idle hours. Active commands, syncs, transfers and unresolved process recovery protect their workspaces. Failed or cancelled jobs can leave partial outputs for inspection. Managed mirrors store their sync state alongside their files, so the state expires with the workspace. Explicit persistent projects and shared caches have their own lifecycle.
+Worker inventory maintenance applies the same scratch policy as the server. Active commands, syncs, transfers and unresolved process recovery protect their workspaces. Failed or cancelled jobs can leave partial outputs for inspection. Managed mirrors store their sync state alongside their files, so the state expires with the workspace. Explicit persistent projects and shared caches have their own lifecycle.
 
 Use matched CLI, Server and Worker builds. Check `worker.capabilities` for `managed_workspace_v1` in `macrun status` or `device_status`.
 
@@ -258,10 +258,16 @@ Keep it in a terminal, stop with Ctrl-C, or configure its own service if request
 
 ## Storage lifecycle
 
-`macrun storage report` reads the latest inventory and `macrun storage scan`
-requests a refresh. By default lifecycle commands address the server. Pass the
-global `--client ID` to address a worker through the server, or pass `--local`
-to the storage subcommand and point `--socket` at the worker control socket.
+`macrun storage report` reads the latest inventory. It aggregates the server and
+connected workers by default. Use `--limit 0` for root summaries, or
+`--root /absolute/root --offset N --limit N` to page through entries in one
+root. `macrun storage scan` requests an asynchronous, bounded refresh. Reports
+include index age and scan status. Scans skip symlink targets and report gaps
+from active paths, permission errors and mount boundaries.
+
+Lifecycle commands address the server by default. Pass the global `--client ID`
+to address a worker through the server. For the worker's private control
+interface, use `--socket PATH` and pass `--local` to the storage subcommand.
 Policy changes require the relevant machine's control socket.
 
 Use the absolute entry path from the inventory. For a worker scratch workspace,
@@ -278,10 +284,11 @@ macrun storage trash purge "$trash_id" --confirm "$trash_id"
 macrun storage audit --limit 25
 ```
 
-Copy the `confirm` value from the clean preview. An occupied restore destination
-keeps the trashed copy recoverable. Move or rename the occupying entry, then retry.
-Each filesystem keeps its own `.macrun-trash`. A move into it reduces active-store
-usage, and the filesystem releases blocks when the trash entry is purged.
+Copy the `confirm` value from the clean preview for an eligible entry. A
+protected row has a reason and cannot be confirmed. An occupied restore
+destination keeps the trashed copy recoverable.
+Each storage root keeps a same-filesystem `.macrun-trash`. A move into it
+reduces active-store usage. Purging trash allows the filesystem to reclaim space.
 Audit records distinguish moved bytes from estimated reclaimed bytes. A pending
 audit record after interruption means the operation's outcome needs inspection.
 
@@ -295,12 +302,21 @@ remains excluded from automatic cleanup even after adoption.
 `macrun storage policy` returns configured and effective values.
 Use `macrun storage policy --set '{"keep_notice_days":7,"keep_expiry_days":14}'`
 to update selected keys. Initial values come from `[storage.policy]` in the server
-or worker TOML. Configure `storage.watch_roots` in the same TOML. Watch roots
-start as read-only discovery sources. By default, retained scratch workspaces
-become pending after seven idle days and enter trash after fourteen. Adopted
-projects and archives use fourteen days, verified orphan mirror state uses
-thirty days, and trash uses seven days. Set a day threshold to zero to disable
-that rule. Mirror states without a verified source record remain protected.
+or worker TOML. Add extra read-only inventory roots in the same TOML. Paths are
+absolute or start with `~/` on the scanning host.
+
+```toml
+[storage]
+watch_roots = ["/absolute/path/to/extra-root"]
+```
+
+Unmanaged directories are discovery-only. Explicit adoption of an eligible
+entry brings it into the lifecycle policy. By default, retained scratch
+workspaces become pending after seven idle days and enter trash after fourteen.
+Adopted projects and archives use fourteen days, verified orphan mirror state
+uses thirty days, and trash uses seven days. Set a configurable day threshold to
+zero to disable that rule. Mirror states without a verified source record remain
+protected.
 
 The disk guard reports low space below 15% or 20 GiB by default. It stages
 eligible managed entries in oldest-idle order, limited by the per-filesystem
@@ -321,3 +337,37 @@ Macrun rotates its managed `server.log` and `worker.log` at 64 MiB with three
 backups by default. The bundled worker writes its managed log in the desktop
 data root. macOS Desktop sends startup errors to `worker.stderr.log`. External
 service-manager stderr sinks follow their own retention configuration.
+
+### Agent storage tools
+
+`storage_report` reads the same index as the CLI. It accepts `client_id`,
+`root`, `offset` and `limit`. With multiple workers, select the worker by
+`client_id` for scratch operations. For server scratch, omit `client_id`.
+
+1. Create a temporary workspace with `workspace_scratch` using `action: "create"`
+   and `host: "server"` or `host: "worker"`. Use the returned path consistently
+   for the task, then retrieve and verify its outputs before expiry.
+2. Call `storage_clean` with the same host, worker target if applicable, and
+   the returned `path`. By default the result is a dry run with a `confirm`
+   value. An operator can pin a directory, and workspaces in use, unowned or
+   outside managed scratch are refused.
+3. After explicit approval, call `storage_clean` again with the preview's
+   `confirm` value. The service checks ownership, protections and the preview
+   again under a lock and moves the workspace into recoverable trash. Use
+   `storage trash`, `storage restore` and `storage audit` on the owning host
+   to inspect or recover an item.
+
+Ownership is tied to the MCP stdio process that created the scratch. A worker
+restart preserves that ownership while the MCP process stays open. A new MCP
+process, CLI-created scratch and automatically allocated exec, sync and
+transfer workspaces are outside this self-cleanup path. Operators can still
+manage those workspaces through the CLI and the retention policy. Use matched
+MCP frontend, server and worker versions. The MCP `workspace_scratch` tool
+supports create and list. Its former `remove` action now directs callers to
+the preview and confirmation flow.
+
+Run the loopback regression with `cargo build --locked` followed by
+`python3 scripts/storage-regression.py`. It starts isolated local services,
+simulates pressure by adjusting their thresholds, and cleans up the fixture
+and child processes on exit. Allow up to two storage maintenance intervals for
+the pressure and recovery checks.

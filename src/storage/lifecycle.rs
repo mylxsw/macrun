@@ -13,6 +13,7 @@ use trash::{Audit, Event, Locked, STATE};
 use uuid::Uuid;
 
 pub(crate) const CAPABILITY: &str = "storage_lifecycle_v1";
+pub(crate) const AGENT_CLEAN: &str = "storage.scratch.clean";
 pub(crate) const MIRROR_OWNER: &str = "storage-owner.json";
 const POLICY: &str = "policy.json";
 pub(super) const MARKER: &str = ".macrun-storage.json";
@@ -170,6 +171,14 @@ struct Args {
     before: Option<i64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentClean {
+    path: PathBuf,
+    scratch_owner: Uuid,
+    confirm: Option<String>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Caller<'a> {
     pub profile: Option<&'a str>,
@@ -180,6 +189,7 @@ pub(crate) fn supported(kind: &str) -> bool {
     matches!(
         kind,
         "storage.clean"
+            | AGENT_CLEAN
             | "storage.adopt"
             | "storage.release"
             | "storage.pin"
@@ -193,7 +203,7 @@ pub(crate) fn supported(kind: &str) -> bool {
 
 pub(crate) fn mutates(kind: &str, args: &Value) -> bool {
     match kind {
-        "storage.clean" | "storage.trash.purge" => !args["confirm"].is_null(),
+        "storage.clean" | "storage.trash.purge" | AGENT_CLEAN => !args["confirm"].is_null(),
         "storage.policy" => !args["policy"].is_null(),
         "storage.audit" | "storage.trash.list" => false,
         _ => true,
@@ -538,6 +548,10 @@ impl Inventory {
         caller: Caller<'_>,
         protected: &[PathBuf],
     ) -> Result<Value> {
+        if kind == AGENT_CLEAN {
+            let _guard = self.lifecycle.lock().unwrap();
+            return self.clean_agent_scratch(serde_json::from_value(args)?, caller, protected);
+        }
         let args: Args = serde_json::from_value(args)?;
         ensure!(
             args.limit.is_none_or(|limit| (1..=PAGE).contains(&limit)),
@@ -569,6 +583,102 @@ impl Inventory {
             }
             _ => bail!("unknown storage operation"),
         }
+    }
+
+    fn clean_agent_scratch(
+        &self,
+        args: AgentClean,
+        caller: Caller<'_>,
+        protected: &[PathBuf],
+    ) -> Result<Value> {
+        ensure!(
+            trash::safe_absolute(&args.path) && args.path.to_str().is_some(),
+            "absolute UTF-8 path without traversal required"
+        );
+        let (root, path) = self
+            .roots
+            .iter()
+            .filter(|root| visible(root, caller))
+            .find_map(|root| {
+                if scratch(root, &args.path) {
+                    return Some((root, args.path.as_path()));
+                }
+                let parent = args.path.parent()?;
+                (root.role == Role::WorkerWork
+                    && args.path.file_name() == Some(OsStr::new("work"))
+                    && scratch(root, parent))
+                .then_some((root, parent))
+            })
+            .context("path is outside managed scratch storage")?;
+        let scope = scratch_scope(root, path);
+        ensure!(
+            scope_visible(scope, caller),
+            "scratch belongs to another worker profile"
+        );
+        ensure!(
+            !self.roots.iter().any(|r| r.path.starts_with(path)),
+            "scratch contains a configured storage root"
+        );
+        ensure!(!overlap(path, protected), "scratch is in use");
+        let _lease = Lease::for_cleanup(&[path.to_owned()])?;
+        let locked = Locked::open(path, true)?;
+        let fd = locked.file.as_raw_fd();
+        let marker =
+            scratch_marker(fd, path).context("scratch ownership marker is missing or invalid")?;
+        let identity = fs::identity(&locked.stat);
+        let owner_marker = crate::server_work::owner_marker(
+            args.scratch_owner,
+            identity,
+            marker["id"].as_str().context("invalid scratch id")?,
+            marker["created_at"]
+                .as_u64()
+                .context("invalid scratch timestamp")?,
+        );
+        ensure!(
+            marker["agent_owner"] == owner_marker,
+            "scratch was not created by this MCP session"
+        );
+        ensure!(
+            !management(fd)?.is_some_and(|marker| marker.pinned),
+            "scratch is pinned"
+        );
+        let measured = locked.measure()?;
+        let rule = "agent_scratch";
+        let preview = json!([
+            path,
+            identity,
+            measured.modified,
+            measured.bytes,
+            marker,
+            rule
+        ]);
+        let confirm = blake3::hash(preview.to_string().as_bytes())
+            .to_hex()
+            .to_string();
+        let Some(expected) = args.confirm else {
+            return Ok(json!({
+                "dry_run":true,"path":path,"bytes":measured.bytes,"rule":rule,"confirm":confirm,
+            }));
+        };
+        ensure!(expected == confirm, "scratch changed since the preview");
+        let audit = Audit::open(&self.cache, true)?;
+        let item = trash::move_locked(
+            &root.path,
+            path,
+            &locked,
+            Event {
+                actor: "mcp",
+                scope,
+                action: "trash",
+                path: Some(path),
+                rule,
+                bytes: measured.bytes,
+            },
+            &audit,
+            None,
+        )?;
+        self.invalidate();
+        Ok(json!({"dry_run":false,"item":item}))
     }
 
     fn policy_operation(&self, update: Option<Value>, caller: Caller<'_>) -> Result<Value> {

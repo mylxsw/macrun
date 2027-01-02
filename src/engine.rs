@@ -1253,10 +1253,10 @@ impl Engine {
             _ if kind.starts_with("workspace.scratch.") => {
                 let operation = kind.trim_start_matches("workspace.scratch.");
                 anyhow::ensure!(
-                    matches!(operation, "create" | "remove" | "list"),
+                    matches!(operation, "create" | "create_owned" | "remove" | "list"),
                     "unknown scratch operation"
                 );
-                if operation == "create" {
+                if matches!(operation, "create" | "create_owned") {
                     self.check_admission("file.write").await?;
                 }
                 self.scratch_operation(operation, a).await

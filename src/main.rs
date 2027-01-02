@@ -107,7 +107,7 @@ enum Cmd {
         generation: Option<String>,
         #[arg(long)]
         snapshot: bool,
-        /// Keep the automatic workspace until explicitly removed.
+        /// Retain the automatic workspace under the keep expiry policy.
         #[arg(long)]
         keep_workspace: bool,
         /// Measure these relative files/directories after execution (repeatable).
@@ -134,7 +134,7 @@ enum Cmd {
         /// Override the destination configured in macrun.toml.
         #[arg(long, conflicts_with = "keep_workspace")]
         workspace_root: Option<String>,
-        /// Keep an automatically allocated workspace until explicitly removed.
+        /// Retain an automatically allocated workspace under the keep expiry policy.
         #[arg(long, conflicts_with = "watch")]
         keep_workspace: bool,
         /// Bypass metadata hash caches on both ends.
@@ -159,7 +159,7 @@ enum Cmd {
         /// Operate on the selected worker's workspaces.
         #[arg(long, conflicts_with = "run")]
         worker: bool,
-        /// Keep a new workspace until explicitly removed.
+        /// Retain a new workspace under the keep expiry policy.
         #[arg(long, conflicts_with_all = ["remove", "list", "in_workspace"])]
         keep: bool,
         /// Run a local shell command inside a pinned server workspace.
@@ -170,7 +170,7 @@ enum Cmd {
         in_workspace: Option<PathBuf>,
     },
     Download {
-        /// Keep a new download workspace until explicitly removed.
+        /// Retain a new download workspace under the keep expiry policy.
         #[arg(long, conflicts_with = "local")]
         keep: bool,
         /// Keep a verified partial file and resume against the same remote version.
@@ -181,7 +181,7 @@ enum Cmd {
         local: Option<PathBuf>,
     },
     Upload {
-        /// Keep a new worker upload workspace until explicitly removed.
+        /// Retain a new worker upload workspace under the keep expiry policy.
         #[arg(long, conflicts_with = "remote")]
         keep: bool,
         /// Reuse this UUID to resume an interrupted binary upload.

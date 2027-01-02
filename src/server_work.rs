@@ -19,6 +19,19 @@ pub const WORKER_STORAGE: &str = ".macrun/w";
 pub const MANAGED_WORKSPACE: &str = "managed_workspace_v1";
 pub(crate) const MARKER: &str = ".macrun-scratch.json";
 
+pub(crate) fn owner_marker(
+    owner: uuid::Uuid,
+    identity: (u64, u64),
+    id: &str,
+    created_at: u64,
+) -> String {
+    // A copied marker must not grant access to another directory.
+    let (device, inode) = identity;
+    blake3::hash(format!("{owner}:{device}:{inode}:{id}:{created_at}").as_bytes())
+        .to_hex()
+        .to_string()
+}
+
 #[derive(Clone)]
 pub struct Scratch {
     work: PathBuf,
@@ -103,7 +116,7 @@ impl Scratch {
 
     pub fn operate(&self, operation: &str, args: &Value, protected: &[PathBuf]) -> Result<Value> {
         match operation {
-            "create" => {
+            "create" | "create_owned" => {
                 let name = match args.get("name") {
                     Some(Value::String(name)) => Some(name.as_str()),
                     Some(Value::Null) | None => None,
@@ -114,7 +127,15 @@ impl Scratch {
                     None => false,
                     Some(_) => anyhow::bail!("keep must be a boolean"),
                 };
-                self.create(name, crate::model::now(), keep)
+                let owner = if operation == "create_owned" {
+                    Some(uuid::Uuid::parse_str(crate::files::string(
+                        args,
+                        "scratch_owner",
+                    )?)?)
+                } else {
+                    None
+                };
+                self.create_with_owner(name, crate::model::now(), keep, owner)
             }
             "remove" => self.remove(Path::new(crate::files::string(args, "path")?), protected),
             "list" => self.list(),
@@ -253,6 +274,16 @@ fn label(name: Option<&str>) -> String {
 
 impl Scratch {
     pub fn create(&self, name: Option<&str>, now: u64, keep: bool) -> Result<Value> {
+        self.create_with_owner(name, now, keep, None)
+    }
+
+    fn create_with_owner(
+        &self,
+        name: Option<&str>,
+        now: u64,
+        keep: bool,
+        owner: Option<uuid::Uuid>,
+    ) -> Result<Value> {
         let root = self.storage(true)?.expect("created storage");
         let label = label(name);
         let (path, ident) = loop {
@@ -274,9 +305,14 @@ impl Scratch {
         } else {
             path.clone()
         };
-        let marker_value =
-            json!({"kind":"scratch","id":ident,"name":name,"created_at":now,"keep":keep});
         let initialize = || -> Result<()> {
+            let mut marker_value =
+                json!({"kind":"scratch","id":ident,"name":name,"created_at":now,"keep":keep});
+            if let Some(owner) = owner {
+                let meta = fs::symlink_metadata(&path)?;
+                marker_value["agent_owner"] =
+                    json!(owner_marker(owner, (meta.dev(), meta.ino()), &ident, now));
+            }
             if self.worker {
                 fs::DirBuilder::new().mode(0o700).create(&payload)?;
             }
