@@ -18,19 +18,29 @@ transport=os.environ.get("MACRUN_TEST_TRANSPORT","quic")
 def spawn(args):
  f=open(root/f'process-{len(children)}.log','w');logs.append(f)
  p=subprocess.Popen([str(binary),*args],stdout=f,stderr=f);children.append(p);return p
-def cli(*args,ok=True,workspace=source):
- p=subprocess.run([*base[:-1],str(workspace),*args],capture_output=True,text=True,timeout=45)
+def cli(*args,ok=True,workspace=source,timeout=45):
+ p=subprocess.run([*base[:-1],str(workspace),*args],capture_output=True,text=True,timeout=timeout)
  if ok:assert p.returncode==0,(args,p.stdout,p.stderr)
  else:assert p.returncode!=0,(args,p.stdout);return p.stderr
  return p.stdout.strip()
 def call(kind,**args):return json.loads(cli('call',kind,'--args',json.dumps(args)))
 def ready():
- for _ in range(180):
+ # A hard stop leaves QUIC to detect loss before the worker can back off
+ # and reconnect. Allow the idle and retry intervals to run within one deadline.
+ deadline=time.monotonic()+35
+ last='no status response'
+ while (remaining:=deadline-time.monotonic())>0:
+  for name,process in (('server',srv),('worker',wrk)):
+   if process.poll() is not None:
+    raise AssertionError(f'{name} exited with {process.returncode} while waiting for reconnect; logs: {root}')
   try:
-   if json.loads(cli('status'))['connected']:return
-  except Exception:pass
-  time.sleep(.1)
- raise AssertionError('worker did not reconnect')
+   status=json.loads(cli('status',timeout=min(2,remaining)))
+   if status['connected']:return
+   last='server reported no connected worker'
+  except (AssertionError,subprocess.TimeoutExpired,json.JSONDecodeError) as error:
+   last=str(error)
+  time.sleep(min(.1,max(0,deadline-time.monotonic())))
+ raise AssertionError(f'worker did not reconnect within 35s: {last}; logs: {root}')
 def done(task):
  for _ in range(200):
   v=call('task.get',task_id=task)

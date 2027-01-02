@@ -74,7 +74,8 @@ jobs:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           RELEASE_ARCH: ${{ matrix.arch }}
         run: |
-          docker run --rm --platform "linux/$RELEASE_ARCH" -v "$PWD:/src" -w /src \
+          # Process recovery tests orphan descendants. Use a PID 1 that reaps them.
+          docker run --rm --init --platform "linux/$RELEASE_ARCH" -v "$PWD:/src" -w /src \
             -e RELEASE_VERSION -e RELEASE_ARCH rust:1.98-bookworm bash -c '
             set -euo pipefail
             apt-get update
@@ -93,7 +94,7 @@ jobs:
           RELEASE_ARCH: ${{ matrix.arch }}
         run: |
           for image in debian:bookworm-slim ubuntu:24.04; do
-            docker run --rm --platform "linux/$RELEASE_ARCH" -v "$PWD:/src:ro" -w /src \
+            docker run --rm --init --platform "linux/$RELEASE_ARCH" -v "$PWD:/src:ro" -w /src \
               -e RELEASE_VERSION -e RELEASE_ARCH "$image" bash scripts/release/test-linux-install.sh
           done
       - uses: actions/upload-artifact@v4
