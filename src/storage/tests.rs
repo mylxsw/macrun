@@ -793,3 +793,98 @@ fn mirror_cleanup_requires_a_verified_missing_source_without_pending_sync() {
         "orphan_mirror_expired"
     );
 }
+
+#[test]
+fn retention_through_an_ancestor_alias_restores_to_the_owned_data_root() {
+    let (_temp, path) = fixture();
+    let real = path.join("real");
+    let data = real.join("data");
+    let tasks = data.join("tasks");
+    let alias = path.join("alias");
+    let alias_data = alias.join("data");
+    stdfs::create_dir_all(&tasks).unwrap();
+    symlink(&real, &alias).unwrap();
+
+    let explicit = uuid::Uuid::new_v4().to_string();
+    let expired = uuid::Uuid::new_v4().to_string();
+    let linked = uuid::Uuid::new_v4().to_string();
+    let outside = path.join("outside");
+    let now = now();
+    let ended_at = now - 45 * 86_400_000;
+    for (task, id) in [
+        (tasks.join(&explicit), &explicit),
+        (tasks.join(&expired), &expired),
+        (outside.clone(), &linked),
+    ] {
+        stdfs::create_dir(&task).unwrap();
+        stdfs::write(task.join("output.log"), id).unwrap();
+        crate::wire::atomic_json(
+            &task.join("result.json"),
+            &json!({
+                "task_id":id,"kind":"exec.start","status":"succeeded",
+                "request_fingerprint":id,"started_at":ended_at,"ended_at":ended_at
+            }),
+        )
+        .unwrap();
+    }
+    symlink(&outside, tasks.join(&linked)).unwrap();
+
+    let lock = trash::Locked::open(&tasks.join(&explicit), true).unwrap();
+    assert!(crate::retention::delete_task(&alias_data, &explicit, false).is_err());
+    drop(lock);
+    crate::retention::delete_task(&alias_data, &explicit, false).unwrap();
+    assert!(!tasks.join(&explicit).exists());
+    assert!(dedup::lookup(&alias_data, &explicit).unwrap().is_some());
+
+    let sweep = || {
+        crate::retention::task_storage(
+            &alias_data,
+            &crate::safety::Safety::default(),
+            &BTreeSet::new(),
+            now,
+        )
+        .unwrap()
+    };
+    let lease = crate::workspace::Lease::pin(&[alias_data.join("tasks").join(&expired)]).unwrap();
+    let blocked = sweep();
+    assert_eq!((blocked.removed, blocked.errors), (0, 0));
+    drop(lease);
+    let swept = sweep();
+    assert_eq!((swept.removed, swept.errors), (1, 0));
+    assert_eq!(
+        stdfs::read_to_string(outside.join("output.log")).unwrap(),
+        linked
+    );
+
+    let inventory =
+        Inventory::new(data.clone(), vec![root(&data, Role::WorkerData)], "test").unwrap();
+    let trash = lifecycle(&inventory, "storage.trash.list", json!({}));
+    let entries = trash["items"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    for entry in entries {
+        let original = Path::new(entry["path"].as_str().unwrap());
+        assert_eq!(original.parent(), Some(tasks.as_path()));
+        let id = original.file_name().unwrap().to_str().unwrap();
+        assert!(!original.exists());
+        let restored = lifecycle(
+            &inventory,
+            "storage.trash.restore",
+            json!({"id":entry["id"]}),
+        );
+        assert_eq!(restored["result"], "restored");
+        assert_eq!(
+            stdfs::read_to_string(original.join("output.log")).unwrap(),
+            id
+        );
+    }
+    assert!(
+        lifecycle(&inventory, "storage.trash.list", json!({}))["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    eprintln!(
+        "alias retention: removed={} errors={}; restored=2; trash_remaining=0",
+        swept.removed, swept.errors
+    );
+}

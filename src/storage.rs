@@ -36,6 +36,26 @@ const SLICE: Duration = Duration::from_millis(100);
 const SLICE_PAUSE: Duration = Duration::from_millis(100);
 const SLICE_ENTRIES: usize = 512;
 
+/// Resolve aliases above a configured data root before opening its managed children.
+pub(crate) fn resolve_data_root(path: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let path = std::path::absolute(path)?;
+    ensure!(trash::safe_absolute(&path), "invalid storage data root");
+    let before = std::fs::symlink_metadata(&path)?;
+    ensure!(
+        before.is_dir(),
+        "storage data root must be a real directory"
+    );
+    let resolved = std::fs::canonicalize(path)?;
+    let dir = fs::open_root(&resolved)?;
+    ensure!(
+        fs::identity(&fs::stat_fd(dir.as_raw_fd())?) == (before.dev(), before.ino()),
+        "storage data root changed during resolution"
+    );
+    Ok(resolved)
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {

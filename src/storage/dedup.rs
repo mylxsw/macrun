@@ -110,10 +110,11 @@ fn lookup_db(db: Option<&Connection>, id: &str) -> Result<Option<Value>> {
 
 pub fn lookup(data: &Path, id: &str) -> Result<Option<Value>> {
     Uuid::parse_str(id)?;
-    let Some(dir) = directory(data, false)? else {
+    let data = super::resolve_data_root(data)?;
+    let Some(dir) = directory(&data, false)? else {
         return Ok(None);
     };
-    let db = database(data, dir.as_raw_fd(), false)?;
+    let db = database(&data, dir.as_raw_fd(), false)?;
     if let Some(record) = lookup_db(db.as_ref(), id)? {
         return Ok(Some(record));
     }
@@ -122,7 +123,8 @@ pub fn lookup(data: &Path, id: &str) -> Result<Option<Value>> {
         Ok(Some((record, _))) => Ok(Some(record)),
         Ok(None) | Err(_) => {
             // Another process may have migrated the JSON after our first read.
-            if let Some(record) = lookup_db(database(data, dir.as_raw_fd(), false)?.as_ref(), id)? {
+            if let Some(record) = lookup_db(database(&data, dir.as_raw_fd(), false)?.as_ref(), id)?
+            {
                 return Ok(Some(record));
             }
             Ok(legacy?.map(|(record, _)| record))
