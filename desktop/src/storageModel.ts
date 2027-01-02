@@ -271,6 +271,56 @@ export function confirmClean(entry: Entry, preview: Preview | undefined) {
   return { path: entry.path, confirm: preview.confirm };
 }
 
+export async function requestCleanupPreview(call: StorageCall, entry: Entry) {
+  const result = await call<{ dry_run: boolean; items: Preview[] }>(
+    "storage.clean",
+    { path: entry.path },
+  );
+  if (
+    !result.dry_run ||
+    result.items.length !== 1 ||
+    result.items[0].path !== entry.path
+  )
+    throw Error(tr("未收到有效的清理预览"));
+  const preview = result.items[0];
+  return { preview, args: confirmClean(entry, preview) };
+}
+
+export async function readRootGroups(
+  call: StorageCall,
+  socket: string | undefined,
+  machine: Machine,
+  root: Root,
+  aborted: () => boolean,
+) {
+  const groups = new Map<string, Group>();
+  let offset = 0;
+  while (!aborted()) {
+    const page = await call<Pick<Root, "groups" | "next_offset">>(
+      "storage.root_page",
+      {
+        root: root.path,
+        indexed_at: machine.index.indexed_at,
+        offset,
+        ...(machine.client_id ? { client_id: machine.client_id } : {}),
+      },
+      socket,
+    );
+    if (aborted()) break;
+    for (const group of page.groups) {
+      const key = groupKey(group);
+      const existing = groups.get(key);
+      if (existing) existing.entries.push(...group.entries);
+      else groups.set(key, { ...group, entries: [...group.entries] });
+    }
+    if (page.next_offset == null) break;
+    if (page.next_offset <= offset || page.next_offset >= root.entry_count)
+      throw Error(tr("根目录报告不可用"));
+    offset = page.next_offset;
+  }
+  return Array.from(groups.values());
+}
+
 export function sortGroups(
   groups: Group[],
   category: Category | "all",
@@ -308,6 +358,27 @@ export function sortGroups(
     .sort(
       (a, b) => b[sort] - a[sort] || groupLabel(a).localeCompare(groupLabel(b)),
     );
+}
+
+export const rootUsageComplete = (root: Root) =>
+  root.complete && root.omitted_entries === 0;
+
+export function machinePhysicalUsage(machine: Machine) {
+  return {
+    bytes: categories.reduce(
+      (total, category) => total + machine.categories[category].physical_bytes,
+      0,
+    ),
+    complete:
+      machine.index.indexed_at != null &&
+      machine.roots.every(rootUsageComplete),
+  };
+}
+
+export function automaticTrashDays(
+  policy?: Pick<Policy, "automatic" | "trash_days">,
+) {
+  return policy?.automatic && policy.trash_days > 0 ? policy.trash_days : null;
 }
 
 export function isPressure(disk: Root["disk"], policy?: Policy) {

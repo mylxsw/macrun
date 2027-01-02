@@ -11,6 +11,7 @@ import {
   count,
   date,
   indexAge,
+  physicalUsage,
   Feedback,
   UsageText,
   useResource,
@@ -19,16 +20,16 @@ import {
   type Resource,
 } from "./storageViews";
 import {
-  categories,
-  confirmClean,
+  requestCleanupPreview,
   groupLabel,
   machineKey,
+  machinePhysicalUsage,
+  rootUsageComplete,
   reasonLabel,
   rootLabel,
   type Entry,
   type Machine,
   type PolicyReply,
-  type Preview,
   type Report,
   type StorageCall,
   type Totals,
@@ -96,7 +97,7 @@ export function StoragePage({
     (!socket ? machines[0] : undefined);
   const root = machine?.roots.find((candidate) => candidate.path === rootPath);
   const policy = useResource(
-    tab === "policy" || (tab === "overview" && !socket)
+    tab === "policy" || tab === "trash" || (tab === "overview" && !socket)
       ? `policy:${revision}`
       : null,
     () => call<PolicyReply>("storage.policy"),
@@ -258,18 +259,7 @@ export function StoragePage({
   ) =>
     prepare(async () => {
       if (action === "clean") {
-        const result = await call<{ dry_run: boolean; items: Preview[] }>(
-          "storage.clean",
-          { path: entry.path },
-        );
-        if (
-          !result.dry_run ||
-          result.items.length !== 1 ||
-          result.items[0].path !== entry.path
-        )
-          throw Error(tr("未收到有效的清理预览"));
-        const preview = result.items[0];
-        const args = confirmClean(entry, preview);
+        const { preview, args } = await requestCleanupPreview(call, entry);
         return {
           title: tr("清理预览"),
           verb: tr("确认移入回收站"),
@@ -502,6 +492,7 @@ export function StoragePage({
               </div>
               {machines.map((item) => {
                 const totals = totalsFor(item);
+                const usage = machinePhysicalUsage(item);
                 return (
                   <div key={machineKey(item)}>
                     <button
@@ -527,17 +518,14 @@ export function StoragePage({
                                 ? tr("暂时无法计算")
                                 : tr("正在计算…")}
                         </small>
+                        {item.index.indexed_at != null && !usage.complete && (
+                          <small>{tr("部分目录或条目未计入统计。")}</small>
+                        )}
                       </span>
                       <strong>
                         {item.index.indexed_at == null
-                          ? "—"
-                          : bytes(
-                              categories.reduce(
-                                (sum, key) =>
-                                  sum + item.categories[key].physical_bytes,
-                                0,
-                              ),
-                            )}
+                          ? tr("未统计")
+                          : physicalUsage(usage.bytes, usage.complete)}
                       </strong>
                       <ChevronRight size={15} aria-hidden />
                     </button>
@@ -674,7 +662,10 @@ export function StoragePage({
                                 </small>
                               )}
                             </span>
-                            <UsageText usage={item.usage} />
+                            <UsageText
+                              usage={item.usage}
+                              complete={rootUsageComplete(item)}
+                            />
                             <ChevronRight size={15} aria-hidden />
                           </button>
                         ))}
@@ -705,22 +696,34 @@ export function StoragePage({
         </>
       )}
       {tab === "trash" && (
-        <Trash
-          key={revision}
-          call={call}
-          revision={revision}
-          prepare={prepare}
-          busy={busy}
-        />
+        <>
+          <p className="storage-muted">{tr("此页显示并操作本机的回收站。")}</p>
+          <Trash
+            key={revision}
+            call={call}
+            revision={revision}
+            prepare={prepare}
+            busy={busy}
+            policy={policy.value?.policy}
+          />
+        </>
       )}
-      {tab === "audit" && <Audit call={call} revision={revision} />}
+      {tab === "audit" && (
+        <>
+          <p className="storage-muted">{tr("此页显示本机的审计记录。")}</p>
+          <Audit call={call} revision={revision} />
+        </>
+      )}
       {tab === "policy" && (
-        <PolicySettings
-          current={policy}
-          call={call}
-          prepare={prepare}
-          busy={busy}
-        />
+        <>
+          <p className="storage-muted">{tr("此页的存储策略仅应用于本机。")}</p>
+          <PolicySettings
+            current={policy}
+            call={call}
+            prepare={prepare}
+            busy={busy}
+          />
+        </>
       )}
       {confirmation && (
         <ConfirmDialog

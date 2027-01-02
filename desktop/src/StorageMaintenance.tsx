@@ -4,6 +4,7 @@ import { useState } from "react";
 import { tr } from "./i18n.mjs";
 import { bytes } from "./Performance";
 import {
+  automaticTrashDays,
   pathName,
   reasonLabel,
   type AuditPage,
@@ -67,16 +68,36 @@ function TrashPreview({ items }: { items: TrashItem[] }) {
     </>
   );
 }
+function TrashRetentionNotice({
+  policy,
+}: {
+  policy?: Pick<Policy, "automatic" | "trash_days">;
+}) {
+  const days = automaticTrashDays(policy);
+  return days == null ? null : (
+    <p>
+      {days === 1
+        ? tr(
+            "storage.single-day::移入回收站的条目将在 {0} 天后自动永久删除。",
+            count(days),
+          )
+        : tr("移入回收站的条目将在 {0} 天后自动永久删除。", count(days))}
+    </p>
+  );
+}
+
 export function Trash({
   call,
   revision,
   prepare,
   busy,
+  policy,
 }: {
   call: StorageCall;
   revision: number;
   prepare: Prepare;
   busy: boolean;
+  policy?: Policy;
 }) {
   const [offsets, setOffsets] = useState([0]);
   const offset = offsets[offsets.length - 1];
@@ -104,7 +125,7 @@ export function Trash({
       const reviewed = [...items.values()];
       const physical = reviewed.reduce((sum, item) => sum + item.bytes, 0);
       return {
-        title: tr("永久清空回收站"),
+        title: tr("永久清空本机回收站"),
         verb: tr("确认永久清空"),
         danger: true,
         body: (
@@ -122,6 +143,7 @@ export function Trash({
                     bytes(physical),
                   )}
             </p>
+            <p>{tr("此操作只清空本机回收站中的预览条目。")}</p>
             <TrashPreview items={reviewed} />
           </>
         ),
@@ -158,6 +180,7 @@ export function Trash({
           {tr("立即清空…")}
         </button>
       </div>
+      <TrashRetentionNotice policy={policy} />
       {page.errors.map((failure) => (
         <Feedback error key={failure.root}>
           {failure.root} · {failure.error}
@@ -375,18 +398,22 @@ export function PolicySettings({
                 ]),
               ),
             };
+            const effective = { ...policy, ...update };
             prepare(async () => ({
               title: tr("保存存储策略"),
               verb: tr("保存"),
               body: (
                 <>
                   <p>
-                    {(update.automatic ?? policy.automatic)
+                    {effective.automatic
                       ? tr(
                           "开启后，到期条目会自动移入回收站。磁盘空间不足时，闲置超过 1 小时的临时工作区、已采纳的归档和目录即使未到期，也可能被移入回收站。已固定和设为保留的条目不会因磁盘空间不足被提前回收。",
                         )
-                      : tr("保存后执行器将按新阈值检查到期条目。")}
+                      : tr(
+                          "关闭后，此策略将停止自动回收到期条目和响应低磁盘压力。仍可手动清理。",
+                        )}
                   </p>
+                  <TrashRetentionNotice policy={effective} />
                   {update.allow_request_replay === true && (
                     <p>{tr("去重记录到期后，同一请求可能再次执行。")}</p>
                   )}

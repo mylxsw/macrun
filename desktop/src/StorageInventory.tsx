@@ -9,9 +9,11 @@ import {
   groupKey,
   groupLabel,
   isPressure,
+  machinePhysicalUsage,
   isRecoverable,
   pathName,
   reasonLabel,
+  readRootGroups,
   sortGroups,
   stateLabel,
   type Category,
@@ -140,10 +142,7 @@ export function MachineSummary({
         : low,
     null,
   );
-  const physical = categories.reduce(
-    (sum, category) => sum + machine.categories[category].physical_bytes,
-    0,
-  );
+  const usage = machinePhysicalUsage(machine);
   const logical = categories.reduce(
     (sum, category) => sum + machine.categories[category].logical_bytes,
     0,
@@ -153,8 +152,11 @@ export function MachineSummary({
       <div className="storage-metrics">
         <div>
           <span>{tr("物理占用")}</span>
-          <strong>{bytes(physical)}</strong>
-          <small>{tr("{0} 逻辑占用", bytes(logical))}</small>
+          <strong>{physicalUsage(usage.bytes, usage.complete)}</strong>
+          <small>
+            {tr("{0} 逻辑占用", physicalUsage(logical, usage.complete))}
+          </small>
+          {!usage.complete && <small>{tr("部分目录或条目未计入统计。")}</small>}
         </div>
         <div>
           <span>{tr("可回收估算")}</span>
@@ -209,47 +211,17 @@ export function MachineSummary({
           <span key={category}>
             <i className={category} />
             {categoryLabel(category)}{" "}
-            <b>{bytes(machine.categories[category].physical_bytes)}</b>
+            <b>
+              {physicalUsage(
+                machine.categories[category].physical_bytes,
+                usage.complete,
+              )}
+            </b>
           </span>
         ))}
       </div>
     </section>
   );
-}
-
-async function rootGroups(
-  call: StorageCall,
-  socket: string | undefined,
-  machine: Machine,
-  root: Root,
-  aborted: () => boolean,
-) {
-  const groups = new Map<string, Group>();
-  let offset = 0;
-  while (!aborted()) {
-    const page = await call<Pick<Root, "groups" | "next_offset">>(
-      "storage.root_page",
-      {
-        root: root.path,
-        indexed_at: machine.index.indexed_at,
-        offset,
-        ...(machine.client_id ? { client_id: machine.client_id } : {}),
-      },
-      socket,
-    );
-    if (aborted()) break;
-    for (const group of page.groups) {
-      const key = groupKey(group);
-      const existing = groups.get(key);
-      if (existing) existing.entries.push(...group.entries);
-      else groups.set(key, { ...group, entries: [...group.entries] });
-    }
-    if (page.next_offset == null) break;
-    if (page.next_offset <= offset || page.next_offset >= root.entry_count)
-      throw Error(tr("根目录报告不可用"));
-    offset = page.next_offset;
-  }
-  return Array.from(groups.values());
 }
 
 export function RootEntries({
@@ -291,7 +263,7 @@ export function RootEntries({
   useEffect(() => {
     let canceled = false;
     setResult({});
-    rootGroups(call, socket, machine, root, () => canceled).then(
+    readRootGroups(call, socket, machine, root, () => canceled).then(
       (value) => {
         if (!canceled) setResult({ value });
       },
