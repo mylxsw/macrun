@@ -54,10 +54,8 @@ pub(crate) fn record_written(path: &Path, task: &Value) {
         return;
     };
     let Some(data) = tasks.parent() else { return };
-    let Some(cache) = INDEXES
-        .get()
-        .and_then(|m| m.lock().ok()?.get(data)?.upgrade())
-    else {
+    let lookup = |root: &Path| INDEXES.get()?.lock().ok()?.get(root)?.upgrade();
+    let Some(cache) = lookup(data).or_else(|| lookup(&std::fs::canonicalize(data).ok()?)) else {
         return;
     };
     let Some(ident) = dir.file_name().and_then(|v| v.to_str()) else {

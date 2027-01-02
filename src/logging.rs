@@ -3,12 +3,20 @@ use crate::model::Reply;
 use serde_json::{Value, json};
 use std::time::Instant;
 
+#[doc(hidden)]
+pub fn enable_managed_file_logs() {
+    crate::storage::logs::ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn event(component: &str, event: &str, fields: Value) {
     let mut record = fields;
     record["time"] = json!(timestamp());
     record["component"] = json!(component);
     record["event"] = json!(event);
-    eprintln!("{record}");
+    let line = record.to_string();
+    if crate::storage::logs::write(component, &line) {
+        eprintln!("{line}");
+    }
 }
 fn timestamp() -> String {
     let millis = crate::model::now();

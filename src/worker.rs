@@ -200,9 +200,9 @@ pub async fn worker_profiles_with_desktop(
         }
     }
     let mut roots = vec![work];
-    if let Some(desktop_data) = desktop_data {
+    if let Some(desktop_data) = &desktop_data {
         roots.push(Root::builtin(
-            desktop_data,
+            desktop_data.clone(),
             Role::DesktopData,
             Some("primary"),
         )?);
@@ -215,7 +215,32 @@ pub async fn worker_profiles_with_desktop(
         )?);
         roots.extend(local.engine.inventory_config().roots(Some(&local.id))?);
     }
-    let inventory = Inventory::new(engines[0].inventory_data().to_owned(), roots, "worker")?;
+    let inventory = Inventory::with_policy(
+        engines[0].inventory_data().to_owned(),
+        roots,
+        "worker",
+        engines[0].inventory_config().policy.clone(),
+    )?;
+    let log_root = desktop_data
+        .as_deref()
+        .unwrap_or_else(|| engines[0].inventory_data());
+    let _log = match crate::storage::logs::configure(
+        "worker",
+        log_root,
+        engines[0].inventory_data(),
+        inventory.effective_policy()?,
+        desktop_data.is_none() || !parent_pipe,
+    ) {
+        Ok(log) => log,
+        Err(error) => {
+            crate::logging::event(
+                "worker",
+                "storage_log_unavailable",
+                json!({"error":error.to_string()}),
+            );
+            None
+        }
+    };
     let mut tasks = tokio::task::JoinSet::new();
     {
         let inventory = inventory.clone();
@@ -234,6 +259,26 @@ pub async fn worker_profiles_with_desktop(
                     activity
                 })
                 .await;
+            Ok(())
+        });
+    }
+    {
+        let inventory = inventory.clone();
+        let engines = engines.clone();
+        let stop = shutdown.clone();
+        tasks.spawn(async move {
+            let mut clock = tokio::time::interval(Duration::from_secs(60));
+            clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = clock.tick() => {
+                        if let Err(error) = maintain_storage(&inventory, &engines).await {
+                            crate::logging::event("worker", "storage_maintenance_failed", json!({"error":error.to_string()}));
+                        }
+                    }
+                }
+            }
             Ok(())
         });
     }
@@ -364,7 +409,7 @@ async fn session(conn: crate::transport::Connection, state: &Session) -> Result<
     } = state;
     let (mut out, mut input) = conn.open_bi().await?;
     out.set_priority(10)?;
-    let status = json!({"ready":true,"transport":conn.name(),"platform":std::env::consts::OS,"version":env!("CARGO_PKG_VERSION"),"instance":instance,"client_id":client_id,"work_directory":engine.work_directory(),"capabilities":["sync_stream_v1", "sync_delta_pack_v1","binary_transfer_v1","artifact_refs_v1","performance_metrics_v1",WORKSPACE_PATHS,crate::server_work::MANAGED_WORKSPACE,crate::storage::CAPABILITY],"name":sysinfo::System::host_name().unwrap_or_else(||"Macrun client".into())});
+    let status = json!({"ready":true,"transport":conn.name(),"platform":std::env::consts::OS,"version":env!("CARGO_PKG_VERSION"),"instance":instance,"client_id":client_id,"work_directory":engine.work_directory(),"capabilities":["sync_stream_v1", "sync_delta_pack_v1","binary_transfer_v1","artifact_refs_v1","performance_metrics_v1",WORKSPACE_PATHS,crate::server_work::MANAGED_WORKSPACE,crate::storage::CAPABILITY,crate::storage::lifecycle::CAPABILITY],"name":sysinfo::System::host_name().unwrap_or_else(||"Macrun client".into())});
     wire::send(
         &mut out,
         &Control::Hello {
@@ -452,6 +497,25 @@ async fn handle(
         out.finish()?;
         return Ok(());
     }
+    if crate::storage::lifecycle::supported(&task.request.kind) {
+        let result = storage_operation(
+            inventory,
+            std::slice::from_ref(&engine),
+            &task.request.kind,
+            task.request.args,
+            Some(source),
+        )
+        .await;
+        let reply = match result {
+            Ok(value) => Reply::Status { value },
+            Err(error) => Reply::Error {
+                error: Fault::new("storage_error", error),
+            },
+        };
+        wire::send(&mut out, &reply).await?;
+        out.finish()?;
+        return Ok(());
+    }
     let mut log = crate::logging::Operation::new("worker", &task.request.kind, &task.job_id);
     log.context(&task.request.args);
     if crate::transfer::supported(&task.request.kind) {
@@ -524,13 +588,15 @@ async fn handle(
             )
             .await?;
         let guard = engine.pin_workspace(&root)?;
-        Ok::<_, anyhow::Error>((root, guard))
+        let mirror_guard =
+            crate::workspace::Lease::pin(&[engine.sync_state_for_resolved_root(&root)])?;
+        Ok::<_, anyhow::Error>((root, guard, mirror_guard))
     }
     .await;
     let _workspace_guard = match resolved {
-        Ok((root, guard)) => {
+        Ok((root, guard, mirror_guard)) => {
             task.project.remote_root = root.to_string_lossy().into_owned();
-            guard
+            (guard, mirror_guard)
         }
         Err(error) => {
             log.status("failed");
@@ -706,7 +772,9 @@ async fn receive_sync(
                 crate::wire::blocking(move || {
                     let _phase = crate::metrics::phase("prepare");
                     let _guard = guard;
-                    sync::Receiver::prepare_with(&r, &st, manifest, strict)
+                    let receiver = sync::Receiver::prepare_with(&r, &st, manifest, strict)?;
+                    crate::storage::lifecycle::record_mirror_source(&st, &r).map_err(sync_error)?;
+                    Ok::<_, Fault>(receiver)
                 })
                 .await
                 .map_err(sync_error)??,
@@ -915,4 +983,92 @@ fn scoped_id(source: &str, request: &str) -> String {
     uuid::Uuid::from_slice(&digest.as_bytes()[..16])
         .unwrap()
         .to_string()
+}
+
+async fn storage_guard(
+    engines: &[Arc<Engine>],
+) -> (Vec<tokio::sync::OwnedMutexGuard<()>>, Vec<PathBuf>) {
+    let mut guards = Vec::with_capacity(engines.len());
+    let mut roots = Vec::with_capacity(engines.len());
+    for engine in engines {
+        guards.push(engine.storage_admission().await);
+        roots.push(engine.inventory_data().to_owned());
+    }
+    (guards, roots)
+}
+
+fn protections(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut result = crate::workspace::active_paths();
+    for root in roots {
+        result.extend(Engine::protected_workspaces(root)?);
+    }
+    Ok(result)
+}
+
+async fn maintain_storage(
+    inventory: &Arc<crate::storage::Inventory>,
+    engines: &[Arc<Engine>],
+) -> Result<()> {
+    let (guard, roots) = storage_guard(engines).await;
+    let service = inventory.clone();
+    crate::wire::blocking(move || {
+        let _guard = guard;
+        let protected = protections(&roots)?;
+        let policy = service.effective_policy()?;
+        if policy.automatic {
+            for root in &roots {
+                crate::storage::dedup::maintain(root, policy.tombstone_ttl(), crate::model::now())?;
+            }
+        }
+        service.maintain(&protected)
+    })
+    .await?
+}
+
+pub(crate) async fn storage_operation(
+    inventory: Arc<crate::storage::Inventory>,
+    engines: &[Arc<Engine>],
+    kind: &str,
+    args: Value,
+    profile: Option<String>,
+) -> Result<Value> {
+    use crate::storage::lifecycle::{Caller, mutates};
+    let mutating = mutates(kind, &args);
+    let (guards, roots) = if mutating {
+        storage_guard(engines).await
+    } else {
+        Default::default()
+    };
+    let mut active = Vec::new();
+    if mutating {
+        for engine in engines {
+            active.extend(engine.inventory_activity().await.paths);
+        }
+    }
+    let kind = kind.to_owned();
+    let engines = engines.to_vec();
+    crate::wire::blocking(move || {
+        let _guards = guards;
+        let actor = profile.as_deref().unwrap_or("worker_control");
+        active.extend(protections(&roots)?);
+        let result = inventory.lifecycle(
+            &kind,
+            args,
+            Caller {
+                profile: profile.as_deref(),
+                actor,
+            },
+            &active,
+        )?;
+        if kind == "storage.clean"
+            && result["dry_run"] == false
+            && let Some(path) = result["item"]["path"].as_str()
+        {
+            for engine in &engines {
+                engine.storage_task_removed(std::path::Path::new(path));
+            }
+        }
+        Ok(result)
+    })
+    .await?
 }

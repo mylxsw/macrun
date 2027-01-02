@@ -869,7 +869,7 @@ async fn start_worker(
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(rt.data.join("worker.log"))?;
+            .open(rt.data.join("worker.stderr.log"))?;
         let mut command = Command::new(binary);
         cfg.apply_worker_environment(&mut command);
         command.arg("worker");

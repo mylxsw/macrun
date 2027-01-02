@@ -216,3 +216,134 @@ impl Drop for Directory {
         unsafe { libc::closedir(self.0.as_ptr()) };
     }
 }
+
+pub(super) fn mkdir(dir: RawFd, name: &OsStr) -> io::Result<()> {
+    let name = c_name(name)?;
+    if unsafe { libc::mkdirat(dir, name.as_ptr(), 0o700) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+pub(super) fn unlink(dir: RawFd, name: &OsStr, directory: bool) -> io::Result<()> {
+    let name = c_name(name)?;
+    let flags = if directory { libc::AT_REMOVEDIR } else { 0 };
+    if unsafe { libc::unlinkat(dir, name.as_ptr(), flags) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+pub(super) fn sync(dir: RawFd) -> io::Result<()> {
+    if unsafe { libc::fsync(dir) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Move one directory entry without following either endpoint or replacing the destination.
+pub(super) fn rename(source: RawFd, name: &OsStr, dest: RawFd, new_name: &OsStr) -> io::Result<()> {
+    let name = c_name(name)?;
+    let new_name = c_name(new_name)?;
+    #[cfg(target_os = "macos")]
+    let result = unsafe {
+        libc::renameatx_np(
+            source,
+            name.as_ptr(),
+            dest,
+            new_name.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::renameat2(
+            source,
+            name.as_ptr(),
+            dest,
+            new_name.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+pub(super) fn write_json<T: serde::Serialize>(
+    dir: RawFd,
+    name: &OsStr,
+    value: &T,
+    replace: bool,
+) -> anyhow::Result<()> {
+    let temp = OsString::from(format!(".storage-{}.tmp", uuid::Uuid::new_v4()));
+    let fd = open_at(
+        dir,
+        &c_name(&temp)?,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+    )?;
+    let mut file = File::from(fd);
+    let result = (|| -> anyhow::Result<()> {
+        serde_json::to_writer(&mut file, value)?;
+        file.sync_all()?;
+        if replace {
+            let from = c_name(&temp)?;
+            let to = c_name(name)?;
+            if unsafe { libc::renameat(dir, from.as_ptr(), dir, to.as_ptr()) } != 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+        } else {
+            rename(dir, &temp, dir, name)?;
+        }
+        sync(dir)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = unlink(dir, &temp, false);
+    }
+    result
+}
+
+pub(super) fn private_dir(parent: RawFd, name: &OsStr, create: bool) -> anyhow::Result<OwnedFd> {
+    if create {
+        match mkdir(parent, name) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let dir = open_dir(parent, name)?;
+    let stat = stat_fd(dir.as_raw_fd())?;
+    anyhow::ensure!(
+        stat.st_uid == unsafe { libc::geteuid() } && stat.st_mode & 0o077 == 0,
+        "storage directory must be private and owned by this user"
+    );
+    Ok(dir)
+}
+
+pub(super) fn open_file(parent: RawFd, name: &OsStr) -> io::Result<OwnedFd> {
+    let fd = open_at(parent, &c_name(name)?, libc::O_RDONLY | libc::O_NONBLOCK)?;
+    if !regular(&stat_fd(fd.as_raw_fd())?) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(fd)
+}
+
+pub(super) fn exclusive(fd: RawFd) -> io::Result<()> {
+    if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+pub(super) fn missing(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+}

@@ -446,12 +446,13 @@ impl Store {
         result
     }
     pub fn open(data: PathBuf) -> Result<Self> {
+        std::fs::create_dir_all(&data)?;
+        let data = std::fs::canonicalize(data)?;
         let mut indexes = INDEXES.get_or_init(Default::default).lock().unwrap();
         indexes.retain(|_, index| index.strong_count() > 0);
         if let Some(index) = indexes.get(&data).and_then(Weak::upgrade) {
             return Ok(Self { data, index });
         }
-        std::fs::create_dir_all(&data)?;
         std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700))?;
         let path = data.join("metrics.sqlite");
         ensure!(
@@ -603,9 +604,8 @@ pub(crate) fn record_written(path: &Path, value: &Value) {
         return;
     };
     let Some(data) = tasks.parent() else { return };
-    let index = INDEXES
-        .get()
-        .and_then(|i| i.lock().ok()?.get(data)?.upgrade());
+    let lookup = |root: &Path| INDEXES.get()?.lock().ok()?.get(root)?.upgrade();
+    let index = lookup(data).or_else(|| lookup(&std::fs::canonicalize(data).ok()?));
     if let Some(index) = index {
         let store = Store {
             data: data.into(),

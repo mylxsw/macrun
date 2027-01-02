@@ -162,6 +162,9 @@ impl Engine {
             );
         }
         std::fs::create_dir_all(data.join("tasks"))?;
+        // Resolve the configured data directory once. Storage operations then use
+        // descriptor-relative opens without following links below that boundary.
+        let data = std::fs::canonicalize(data)?;
         let key_path = data.join("request-key");
         let key = if key_path.exists() {
             std::fs::read(&key_path)?
@@ -353,7 +356,7 @@ impl Engine {
         )
     }
 
-    fn protected_workspaces(data: &Path, scratch: &Scratch) -> Result<Vec<PathBuf>> {
+    pub(crate) fn protected_workspaces(data: &Path) -> Result<Vec<PathBuf>> {
         let mut paths = Vec::new();
         for entry in std::fs::read_dir(data.join("tasks"))? {
             let entry = entry?;
@@ -377,9 +380,7 @@ impl Engine {
             };
             if running || journal {
                 for field in ["workspace_root", "cwd"] {
-                    if let Some(path) = result["arguments"][field].as_str().map(PathBuf::from)
-                        && path.starts_with(scratch.root())
-                    {
+                    if let Some(path) = result["arguments"][field].as_str().map(PathBuf::from) {
                         paths.push(path);
                     }
                 }
@@ -402,7 +403,7 @@ impl Engine {
         wire::blocking(move || {
             let _admission = admission;
             let protected = if _admission.is_some() {
-                Self::protected_workspaces(&data, &scratch)?
+                Self::protected_workspaces(&data)?
             } else {
                 Vec::new()
             };
@@ -858,21 +859,11 @@ impl Engine {
         }
     }
     pub async fn prune_history(&self) -> Result<Value> {
-        let value = self.prune_history_inner(None).await?;
-        if self.scratch.is_some() {
-            match self.scratch_operation("sweep", Value::Null).await {
-                Ok(report) if report["removed"] != 0 || report["errors"] != 0 => {
-                    crate::logging::event("worker", "workspace_cleanup", report);
-                }
-                Err(error) => crate::logging::event(
-                    "worker",
-                    "workspace_cleanup_failed",
-                    json!({"error":error.to_string()}),
-                ),
-                _ => {}
-            }
-        }
-        Ok(value)
+        self.prune_history_inner(None).await
+    }
+
+    pub(crate) async fn storage_admission(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.submissions.clone().lock_owned().await
     }
     async fn prune_history_inner(&self, completed: Option<&str>) -> Result<Value> {
         let admission = self.submissions.clone().lock_owned().await;
@@ -1047,6 +1038,20 @@ impl Engine {
     pub async fn local_task_list(&self, args: Value) -> Result<Value> {
         self.history.page(args).await
     }
+    pub(crate) fn storage_task_removed(&self, path: &Path) {
+        if std::path::absolute(&self.data)
+            .ok()
+            .is_some_and(|data| path.parent() == Some(data.join("tasks").as_path()))
+            && let Some(id) = path.file_name().and_then(|name| name.to_str())
+        {
+            self.history.removed(id);
+            if let Some(store) = &self.metrics_store {
+                let _ = store.remove(id);
+            }
+            self.changed();
+        }
+    }
+
     pub async fn local_task_storage(&self, ident: &str, delete: bool) -> Result<Value> {
         let admission = self.submissions.clone().lock_owned().await;
         let active = self.tasks.lock().await.contains_key(ident);
@@ -1131,11 +1136,8 @@ impl Engine {
                 .join(ident)
                 .join("result.json")
                 .is_file()
-                || self
-                    .data
-                    .join("dedup")
-                    .join(format!("{ident}.json"))
-                    .is_file())
+                || crate::storage::dedup::lookup(&self.data, ident)
+                    .is_ok_and(|record| record.is_some()))
     }
     pub async fn handle(self: &Arc<Self>, kind: &str, a: Value) -> Result<Value> {
         match kind {
@@ -1162,16 +1164,14 @@ impl Engine {
                 // retention cleanup moves completed tasks into dedup records.
                 let _guard = self.submissions.lock().await;
                 let dir = self.directory(string(&a, "task_id")?)?;
-                let mut v: Value = serde_json::from_slice(
-                    &tokio::fs::read(if dir.join("result.json").exists() {
-                        dir.join("result.json")
-                    } else {
-                        self.data
-                            .join("dedup")
-                            .join(format!("{}.json", string(&a, "task_id")?))
-                    })
-                    .await?,
-                )?;
+                let result_path = dir.join("result.json");
+                let mut v: Value = match tokio::fs::read(result_path).await {
+                    Ok(bytes) => serde_json::from_slice(&bytes)?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        crate::storage::dedup::required(&self.data, string(&a, "task_id")?)?
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 let log = dir.join("output.log");
                 if log.exists() {
                     let tail = a["tail_bytes"].as_u64().map(|n| n.clamp(1, 65536));
@@ -1202,15 +1202,18 @@ impl Engine {
             "task.cancel" => {
                 let _guard = self.submissions.lock().await;
                 let id = string(&a, "task_id")?;
-                let mut p = self.directory(id)?.join("result.json");
+                let p = self.directory(id)?.join("result.json");
                 if let Some(c) = self.tasks.lock().await.get(id) {
                     c.cancel();
                     return Ok(json!({"task_id":id,"cancel_requested":true}));
                 }
-                if !p.exists() {
-                    p = self.data.join("dedup").join(format!("{id}.json"));
-                }
-                let v: Value = serde_json::from_slice(&tokio::fs::read(p).await?)?;
+                let v: Value = match tokio::fs::read(p).await {
+                    Ok(bytes) => serde_json::from_slice(&bytes)?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        crate::storage::dedup::required(&self.data, id)?
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 Ok(json!({"task_id":id,"cancel_requested":false,"status":v["status"]}))
             }
             "mcp.servers" => Ok(json!({"servers":self.config.mcp.keys().collect::<Vec<_>>()})),
@@ -1410,13 +1413,14 @@ impl Engine {
         let _guard = self.submissions.lock().await;
         let request_fingerprint = self.fingerprint(&a)?;
         let path = dir.join("result.json");
-        let tombstone = self.data.join("dedup").join(format!("{task_id}.json"));
-        if path.exists() || tombstone.exists() {
-            let v: Value = serde_json::from_slice(&std::fs::read(if path.exists() {
-                &path
-            } else {
-                &tombstone
-            })?)?;
+        let previous: Option<Value> = match std::fs::read(&path) {
+            Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                crate::storage::dedup::lookup(&self.data, &task_id)?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(v) = previous {
             if v["kind"] != kind || v["request_fingerprint"] != request_fingerprint {
                 bail!("request_id already belongs to a different operation");
             }
@@ -1432,6 +1436,7 @@ impl Engine {
         }
         let mut allocated = None;
         let mut workspace_guards = Vec::new();
+        let mut cleanup_pin = None;
         if kind == "exec.start" {
             let safety = self.safety.lock().await.clone();
             let mut workspace = a["workspace_root"]
@@ -1471,6 +1476,10 @@ impl Engine {
                 *root = crate::workspace::resolve(root)?;
                 workspace_guards.push(guard);
             }
+            let protected: Vec<_> = std::iter::once(cwd.clone())
+                .chain(workspace.iter().cloned())
+                .collect();
+            cleanup_pin = Some(crate::workspace::Lease::pin(&protected)?);
             a["cwd"] = json!(cwd);
             if let Some(root) = workspace {
                 a["workspace_root"] = json!(root);
@@ -1527,7 +1536,7 @@ impl Engine {
             initial["approved_by_rule"] = json!(rule);
         }
         if let Err(error) = wire::persist(&path, &initial).await {
-            drop(workspace_guards);
+            drop((workspace_guards, cleanup_pin));
             if let Some(workspace) = &allocated {
                 let scratch = self.scratch()?.clone();
                 let path = PathBuf::from(string(workspace, "path")?);
@@ -1561,6 +1570,7 @@ impl Engine {
         let kind = kind.to_owned();
         tokio::spawn(async move {
             let workspace_guards = workspace_guards;
+            let cleanup_pin = cleanup_pin;
             let mut result = initial;
             if let Some(reserved) = &reservation {
                 capture.update(|m| m.parent_task_id = Some(reserved.parent_task_id.clone()));
@@ -1673,7 +1683,7 @@ impl Engine {
                     "exit_code":result.pointer("/result/exit_code")
                 }),
             );
-            drop(workspace_guards);
+            drop((workspace_guards, cleanup_pin));
             engine.prune_after_task(&ident).await;
             engine.approvals.lock().await.remove(&ident);
             engine.tasks.lock().await.remove(&ident);
@@ -1727,6 +1737,7 @@ impl Engine {
             let _phase = crate::metrics::phase("snapshot_copy");
             let generation = crate::workspace::generation(&root)?;
             let state = self.sync_state(&root)?;
+            let mirror_guard = crate::workspace::Lease::pin(std::slice::from_ref(&state))?;
             let source = root.clone();
             let destination = match &self.work_directory {
                 Some(work) => {
@@ -1741,7 +1752,7 @@ impl Engine {
                 .strip_prefix(crate::workspace::resolve(&root)?)?
                 .to_path_buf();
             crate::wire::blocking(move || {
-                let _guard = guard;
+                let _guard = (guard, mirror_guard);
                 crate::snapshot::create(&source, &state, &destination, &generation)
             })
             .await??;

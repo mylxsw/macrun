@@ -638,7 +638,11 @@ fn retention_preserves_active_leases_and_recent_or_unowned_files() {
     assert!(!part.exists() && !meta.exists());
     let finished = d.path().join("sync-jobs").join(id());
     let active = d.path().join("sync-jobs").join(id());
-    wire::atomic_json(&finished.join("result.json"), &json!({"ended_at":1})).unwrap();
+    wire::atomic_json(
+        &finished.join("result.json"),
+        &json!({"job_id":finished.file_name().unwrap().to_str().unwrap(),"ended_at":1}),
+    )
+    .unwrap();
     wire::atomic_json(&active.join("result.json"), &json!({"status":"syncing"})).unwrap();
     assert_eq!(macrun::retention::sync_jobs(d.path(), 2).unwrap(), 1);
     assert!(active.exists());

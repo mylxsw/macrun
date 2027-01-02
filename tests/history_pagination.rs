@@ -203,10 +203,9 @@ async fn history_pagination_is_available_over_the_private_control_socket() {
         .unwrap();
     assert_eq!(page["total"], 0);
     assert!(
-        data.path()
-            .join("dedup")
-            .join(format!("{task_id}.json"))
-            .exists()
+        macrun::storage::dedup::lookup(data.path(), &task_id)
+            .unwrap()
+            .is_some()
     );
     assert!(
         macrun::local::request(&socket, "task_detail", json!({"task_id":uuid::Uuid::nil()}))

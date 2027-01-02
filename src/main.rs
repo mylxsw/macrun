@@ -198,6 +198,169 @@ enum StorageCmd {
     Report(StorageArgs),
     /// Queue a bounded background refresh and return the latest report.
     Scan(StorageArgs),
+    /// Preview cleanup or confirm a previously previewed path.
+    Clean {
+        #[command(flatten)]
+        target: StorageTarget,
+        path: Option<PathBuf>,
+        #[arg(long, requires = "path")]
+        confirm: Option<String>,
+        #[command(flatten)]
+        page: StoragePage,
+    },
+    /// Adopt a directory within a configured storage root.
+    Adopt {
+        #[command(flatten)]
+        target: StorageTarget,
+        path: PathBuf,
+    },
+    /// Release an adopted directory or clear a retained workspace's keep flag.
+    Release {
+        #[command(flatten)]
+        target: StorageTarget,
+        path: PathBuf,
+    },
+    /// Protect a managed entry from cleanup.
+    Pin {
+        #[command(flatten)]
+        target: StorageTarget,
+        path: PathBuf,
+        #[arg(long)]
+        unpin: bool,
+    },
+    /// List recoverable entries or preview and purge trash.
+    Trash {
+        #[command(flatten)]
+        target: StorageTarget,
+        #[command(subcommand)]
+        operation: Option<StorageTrash>,
+    },
+    /// Return a trashed entry to its original path.
+    Restore {
+        #[command(flatten)]
+        target: StorageTarget,
+        id: uuid::Uuid,
+    },
+    /// Read storage audit events.
+    Audit {
+        #[command(flatten)]
+        target: StorageTarget,
+        #[arg(long)]
+        before: Option<i64>,
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Select an audit database root returned by the default query.
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+    /// Show the policy or apply a JSON patch using the machine's control socket.
+    Policy {
+        #[command(flatten)]
+        target: StorageTarget,
+        #[arg(long)]
+        set: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum StorageTrash {
+    List(StoragePage),
+    Purge {
+        id: Option<uuid::Uuid>,
+        #[arg(long, requires = "id")]
+        confirm: Option<String>,
+        #[command(flatten)]
+        page: StoragePage,
+    },
+}
+
+#[derive(clap::Args, Default)]
+struct StoragePage {
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+    #[arg(long)]
+    limit: Option<usize>,
+}
+
+#[derive(clap::Args)]
+struct StorageTarget {
+    /// Use the worker control socket given by --socket.
+    #[arg(long, conflicts_with = "client")]
+    local: bool,
+}
+
+impl StorageCmd {
+    fn request(self) -> anyhow::Result<(&'static str, bool, serde_json::Value)> {
+        let (kind, local, args) = match self {
+            Self::Report(options) => (
+                "storage.report",
+                options.local,
+                json!({"root":options.root,"offset":options.offset,"limit":options.limit}),
+            ),
+            Self::Scan(options) => (
+                "storage.scan",
+                options.local,
+                json!({"root":options.root,"offset":options.offset,"limit":options.limit}),
+            ),
+            Self::Clean {
+                target,
+                path,
+                confirm,
+                page,
+            } => (
+                "storage.clean",
+                target.local,
+                json!({"path":path,"confirm":confirm,"offset":page.offset,"limit":page.limit}),
+            ),
+            Self::Adopt { target, path } => ("storage.adopt", target.local, json!({"path":path})),
+            Self::Release { target, path } => {
+                ("storage.release", target.local, json!({"path":path}))
+            }
+            Self::Pin {
+                target,
+                path,
+                unpin,
+            } => (
+                "storage.pin",
+                target.local,
+                json!({"path":path,"pinned":!unpin}),
+            ),
+            Self::Trash { target, operation } => {
+                match operation.unwrap_or(StorageTrash::List(StoragePage::default())) {
+                    StorageTrash::List(page) => (
+                        "storage.trash.list",
+                        target.local,
+                        json!({"offset":page.offset,"limit":page.limit}),
+                    ),
+                    StorageTrash::Purge { id, confirm, page } => (
+                        "storage.trash.purge",
+                        target.local,
+                        json!({"id":id,"confirm":confirm,"offset":page.offset,"limit":page.limit}),
+                    ),
+                }
+            }
+            Self::Restore { target, id } => {
+                ("storage.trash.restore", target.local, json!({"id":id}))
+            }
+            Self::Audit {
+                target,
+                before,
+                limit,
+                root,
+            } => (
+                "storage.audit",
+                target.local,
+                json!({"before":before,"limit":limit,"path":root}),
+            ),
+            Self::Policy { target, set } => {
+                let policy = set
+                    .map(|value| serde_json::from_str::<serde_json::Value>(&value))
+                    .transpose()?;
+                ("storage.policy", target.local, json!({"policy":policy}))
+            }
+        };
+        Ok((kind, local, args))
+    }
 }
 
 #[derive(clap::Args)]
@@ -218,6 +381,7 @@ struct StorageArgs {
 
 #[tokio::main]
 async fn main() {
+    macrun::logging::enable_managed_file_logs();
     if let Err(e) = entry().await {
         eprintln!("{e:#}");
         std::process::exit(1);
@@ -415,12 +579,8 @@ async fn entry() -> anyhow::Result<()> {
         }
         Cmd::Mcp => return frontend::mcp_for(cli.socket, root, cli.client).await,
         Cmd::Storage { operation } => {
-            let (kind, options) = match operation {
-                StorageCmd::Report(options) => ("storage.report", options),
-                StorageCmd::Scan(options) => ("storage.scan", options),
-            };
-            let args = json!({"root":options.root,"offset":options.offset,"limit":options.limit});
-            if options.local {
+            let (kind, local, args) = operation.request()?;
+            if local {
                 let result = macrun::local::request(&cli.socket, kind, args).await?;
                 println!("{}", serde_json::to_string_pretty(&result)?);
                 return Ok(());

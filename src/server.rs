@@ -78,6 +78,7 @@ pub async fn serve_with_storage(
     use crate::storage::{Inventory, Role, Root};
     let mut roots = config.roots(None)?;
     let _lock = wire::lock(&data)?;
+    let data = std::fs::canonicalize(data)?;
     let work_directory = match work_directory {
         Some(path) => {
             anyhow::ensure!(path.is_absolute(), "server work directory must be absolute");
@@ -140,7 +141,24 @@ pub async fn serve_with_storage(
     if let Some(work) = &work_directory {
         roots.push(Root::builtin(work.clone(), Role::ServerWork, None)?);
     }
-    let inventory = Inventory::new(data.clone(), roots, "server")?;
+    let inventory = Inventory::with_policy(data.clone(), roots, "server", config.policy)?;
+    let _log = match crate::storage::logs::configure(
+        "server",
+        &data,
+        &data,
+        inventory.effective_policy()?,
+        true,
+    ) {
+        Ok(log) => log,
+        Err(error) => {
+            crate::logging::event(
+                "server",
+                "storage_log_unavailable",
+                json!({"error":error.to_string()}),
+            );
+            None
+        }
+    };
     let stop = tokio_util::sync::CancellationToken::new();
     let _inventory_guard = stop.clone().drop_guard();
     let inventory_task = {
@@ -173,26 +191,32 @@ pub async fn serve_with_storage(
         json!({"address":endpoint.local_addr()?.to_string(),"socket":socket,"work_directory":work_directory}),
     );
     let mut cleanup = tokio::time::interval(Duration::from_secs(3600));
+    let maintenance = {
+        let inventory = inventory.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = tick.tick() => {
+                        let inventory = inventory.clone();
+                        let result = wire::blocking(move || inventory.maintain(&crate::workspace::active_paths())).await;
+                        if let Err(error) = result.and_then(|result| result) {
+                            crate::logging::event("server", "storage_maintenance_failed", json!({"error":error.to_string()}));
+                        }
+                    }
+                }
+            }
+        })
+    };
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         tokio::select! {
             _=cleanup.tick()=>{
                 let d=data.clone();
                 tokio::spawn(async move {let _=crate::wire::blocking(move||crate::retention::sync_jobs(&d,now().saturating_sub(30*86_400_000))).await;});
-                if let Some(work)=work_directory.clone() {
-                    tokio::spawn(async move {
-                        let report=crate::wire::blocking(move||crate::server_work::Scratch::server(&work).sweep(now(),&[])).await;
-                        match report {
-                            Ok(Ok(value))=>{
-                                if value["removed"] != 0 || value["errors"] != 0 {
-                                    crate::logging::event("server","work_cleanup",json!({"status":"succeeded","removed":value["removed"],"reclaimed_bytes":value["reclaimed_bytes"],"errors":value["errors"]}));
-                                }
-                            }
-                            Ok(Err(error))=>crate::logging::event("server","work_cleanup",json!({"status":"failed","error":format!("{error:#}")})),
-                            Err(error)=>crate::logging::event("server","work_cleanup",json!({"status":"failed","error":format!("{error:#}")})),
-                        }
-                    });
-                }
             },
             accepted=async{if let Some((listener,acceptor))=&tcp{let (stream,_)=listener.accept().await?;Ok::<_,anyhow::Error>((stream,acceptor.clone()))}else{std::future::pending().await}}=>{
                 let (stream,acceptor)=accepted?;let s=state.clone();let t=token.clone();let d=data.clone();
@@ -206,6 +230,7 @@ pub async fn serve_with_storage(
     }
     stop.cancel();
     inventory_task.await?;
+    maintenance.await?;
     state.lock().await.draining = true;
     let _ = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -420,6 +445,16 @@ async fn handle_cli(
     if matches!(req.kind.as_str(), "storage.report" | "storage.scan") {
         let reply = match storage_request(req, &state, &inventory, target).await {
             Ok(value) => Reply::Status { value },
+            Err(error) => Reply::Error {
+                error: Fault::new("storage_error", error),
+            },
+        };
+        wire::send(&mut socket, &reply).await?;
+        return Ok(());
+    }
+    if crate::storage::lifecycle::supported(&req.kind) {
+        let reply = match storage_lifecycle(req, &state, inventory, target).await {
+            Ok(reply) => reply,
             Err(error) => Reply::Error {
                 error: Fault::new("storage_error", error),
             },
@@ -1302,5 +1337,60 @@ fn select_client(state: &State, target: Option<&str>) -> Outcome<String> {
             "client_required",
             "multiple clients connected; select client_id from status",
         )),
+    }
+}
+
+async fn storage_lifecycle(
+    request: Request,
+    state: &Shared,
+    inventory: Arc<crate::storage::Inventory>,
+    target: Option<String>,
+) -> Result<Reply> {
+    use crate::storage::lifecycle::{CAPABILITY, Caller};
+    match target {
+        None => {
+            let value = wire::blocking(move || {
+                inventory.lifecycle(
+                    &request.kind,
+                    request.args,
+                    Caller {
+                        profile: None,
+                        actor: "server_control",
+                    },
+                    &crate::workspace::active_paths(),
+                )
+            })
+            .await??;
+            Ok(Reply::Status { value })
+        }
+        Some(target) => {
+            let peer = {
+                let state = state.lock().await;
+                let id = select_client(&state, Some(&target))?;
+                state.peers[&id].clone()
+            };
+            anyhow::ensure!(
+                peer.status["capabilities"]
+                    .as_array()
+                    .is_some_and(|caps| caps.iter().any(|cap| cap == CAPABILITY)),
+                "worker does not support storage lifecycle operations"
+            );
+            tokio::time::timeout(Duration::from_secs(30), async {
+                let (mut out, mut input) = peer.connection.open_bi().await?;
+                wire::send(
+                    &mut out,
+                    &Task {
+                        job_id: id(),
+                        request,
+                        project: Project::default(),
+                        manifest: None,
+                    },
+                )
+                .await?;
+                out.finish()?;
+                wire::recv(&mut input).await
+            })
+            .await?
+        }
     }
 }
