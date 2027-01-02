@@ -101,6 +101,16 @@ impl Drop for Lease {
     }
 }
 
+pub(crate) fn active_paths() -> Vec<PathBuf> {
+    LEASES.get().map_or_else(Vec::new, |held| {
+        held.lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(_, paths, _)| paths.iter().cloned())
+            .collect()
+    })
+}
+
 pub fn generation(root: &Path) -> Result<String> {
     Ok(std::fs::read_to_string(root.join(".macrun/generation"))?)
 }

@@ -904,6 +904,8 @@ async fn start_worker(
         command
             .arg("--data")
             .arg(&worker_data)
+            .arg("--desktop-data")
+            .arg(&rt.data)
             .arg("--control-socket")
             .arg(&rt.socket)
             .arg("--parent-pipe")

@@ -82,6 +82,15 @@ pub async fn serve_connections(
     connections: Vec<LocalConnection>,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    serve_connections_with_inventory(socket, connections, shutdown, None).await
+}
+
+pub(crate) async fn serve_connections_with_inventory(
+    socket: PathBuf,
+    connections: Vec<LocalConnection>,
+    shutdown: CancellationToken,
+    inventory: Option<Arc<crate::storage::Inventory>>,
+) -> Result<()> {
     anyhow::ensure!(!connections.is_empty(), "no connections");
     let connections = Arc::new(connections);
     let parent = socket
@@ -116,8 +125,8 @@ pub async fn serve_connections(
             accepted=listener.accept()=>{
                 let (stream,_) = accepted?;
                 if stream.peer_cred()?.uid() != unsafe { libc::geteuid() } { continue; }
-                let c=connections.clone(); let s=shutdown.clone();
-                tokio::spawn(async move { let _=handle(stream,c,s).await; });
+                let c=connections.clone(); let s=shutdown.clone(); let inventory=inventory.clone();
+                tokio::spawn(async move { let _=handle(stream,c,s,inventory).await; });
             }
         }
     }
@@ -291,6 +300,7 @@ async fn handle(
     mut stream: UnixStream,
     connections: Arc<Vec<LocalConnection>>,
     shutdown: CancellationToken,
+    inventory: Option<Arc<crate::storage::Inventory>>,
 ) -> Result<()> {
     let req: Value =
         tokio::time::timeout(Duration::from_secs(5), wire::recv(&mut stream)).await??;
@@ -312,7 +322,14 @@ async fn handle(
         return Ok(());
     }
     let action = req["action"].as_str().unwrap_or("");
-    let r = dispatch(&connections, action, req["args"].clone(), &shutdown).await;
+    let r = if matches!(action, "storage.report" | "storage.scan") {
+        match inventory {
+            Some(inventory) => inventory.reply(action, req["args"].clone(), None),
+            None => Err(anyhow::anyhow!("storage inventory unavailable")),
+        }
+    } else {
+        dispatch(&connections, action, req["args"].clone(), &shutdown).await
+    };
     let reply = r.unwrap_or_else(|e| json!({"error":e.to_string()}));
     wire::send(&mut stream, &reply).await?;
     Ok(())

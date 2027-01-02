@@ -38,11 +38,30 @@ pub async fn worker_managed(
     parent_pipe: bool,
     work_directory: Option<PathBuf>,
 ) -> Result<()> {
+    worker_managed_with_desktop(
+        opts,
+        control,
+        injected_token,
+        parent_pipe,
+        work_directory,
+        None,
+    )
+    .await
+}
+
+pub async fn worker_managed_with_desktop(
+    opts: Options,
+    control: Option<PathBuf>,
+    injected_token: Option<String>,
+    parent_pipe: bool,
+    work_directory: Option<PathBuf>,
+    desktop_data: Option<PathBuf>,
+) -> Result<()> {
     let mut tokens = std::collections::BTreeMap::new();
     if let Some(token) = injected_token {
         tokens.insert("primary".to_owned(), token);
     }
-    worker_profiles(
+    worker_profiles_with_desktop(
         vec![Profile {
             id: "primary".into(),
             name: opts.server.to_string(),
@@ -52,6 +71,7 @@ pub async fn worker_managed(
         tokens,
         parent_pipe,
         work_directory,
+        desktop_data,
     )
     .await
 }
@@ -61,6 +81,17 @@ pub async fn worker_profiles(
     tokens: std::collections::BTreeMap<String, String>,
     parent_pipe: bool,
     work_directory: Option<PathBuf>,
+) -> Result<()> {
+    worker_profiles_with_desktop(profiles, control, tokens, parent_pipe, work_directory, None).await
+}
+
+pub async fn worker_profiles_with_desktop(
+    profiles: Vec<Profile>,
+    control: Option<PathBuf>,
+    tokens: std::collections::BTreeMap<String, String>,
+    parent_pipe: bool,
+    work_directory: Option<PathBuf>,
+    desktop_data: Option<PathBuf>,
 ) -> Result<()> {
     anyhow::ensure!(
         !profiles.is_empty() && profiles.len() <= 16,
@@ -161,12 +192,57 @@ pub async fn worker_profiles(
         engines.push(engine.clone());
         jobs.push((profile, endpoint, token, engine, tx));
     }
+    use crate::storage::{Inventory, Role, Root};
+    let mut work = Root::builtin(work_directory, Role::WorkerWork, None)?;
+    for local in &locals {
+        for namespace in local.engine.inventory_namespaces() {
+            work.register_namespace(namespace, &local.id);
+        }
+    }
+    let mut roots = vec![work];
+    if let Some(desktop_data) = desktop_data {
+        roots.push(Root::builtin(
+            desktop_data,
+            Role::DesktopData,
+            Some("primary"),
+        )?);
+    }
+    for local in &locals {
+        roots.push(Root::builtin(
+            local.engine.inventory_data().to_owned(),
+            Role::WorkerData,
+            Some(&local.id),
+        )?);
+        roots.extend(local.engine.inventory_config().roots(Some(&local.id))?);
+    }
+    let inventory = Inventory::new(engines[0].inventory_data().to_owned(), roots, "worker")?;
     let mut tasks = tokio::task::JoinSet::new();
+    {
+        let inventory = inventory.clone();
+        let stop = shutdown.clone();
+        let engines = engines.clone();
+        tasks.spawn(async move {
+            inventory
+                .run(stop, || async {
+                    let mut activity = crate::storage::Activity {
+                        paths: crate::workspace::active_paths(),
+                        ..Default::default()
+                    };
+                    for engine in &engines {
+                        activity.merge(engine.inventory_activity().await);
+                    }
+                    activity
+                })
+                .await;
+            Ok(())
+        });
+    }
     let disconnect = CancellationToken::new();
     for (profile, endpoint, token, engine, connection) in jobs {
         let lock = sync_lock.clone();
         let stop = disconnect.clone();
         let client = client_id.clone();
+        let inventory = inventory.clone();
         tasks.spawn(async move {
             run_connection(
                 endpoint,
@@ -180,6 +256,7 @@ pub async fn worker_profiles(
                     engine,
                     sync_lock: lock,
                     connection,
+                    inventory,
                 },
             )
             .await
@@ -188,7 +265,13 @@ pub async fn worker_profiles(
     if let Some(socket) = control {
         let stop = shutdown.clone();
         tasks.spawn(async move {
-            let result = crate::local::serve_connections(socket, locals, stop.clone()).await;
+            let result = crate::local::serve_connections_with_inventory(
+                socket,
+                locals,
+                stop.clone(),
+                Some(inventory),
+            )
+            .await;
             if result.is_err() {
                 stop.cancel();
             }
@@ -240,6 +323,7 @@ struct Session {
     engine: Arc<Engine>,
     sync_lock: Arc<Mutex<()>>,
     connection: tokio::sync::watch::Sender<crate::local::ConnectionState>,
+    inventory: Arc<crate::storage::Inventory>,
 }
 async fn run_connection(
     endpoint: quinn::Endpoint,
@@ -276,10 +360,11 @@ async fn session(conn: crate::transport::Connection, state: &Session) -> Result<
         engine,
         sync_lock,
         connection,
+        inventory,
     } = state;
     let (mut out, mut input) = conn.open_bi().await?;
     out.set_priority(10)?;
-    let status = json!({"ready":true,"transport":conn.name(),"platform":std::env::consts::OS,"version":env!("CARGO_PKG_VERSION"),"instance":instance,"client_id":client_id,"work_directory":engine.work_directory(),"capabilities":["sync_stream_v1", "sync_delta_pack_v1","binary_transfer_v1","artifact_refs_v1","performance_metrics_v1",WORKSPACE_PATHS,crate::server_work::MANAGED_WORKSPACE],"name":sysinfo::System::host_name().unwrap_or_else(||"Macrun client".into())});
+    let status = json!({"ready":true,"transport":conn.name(),"platform":std::env::consts::OS,"version":env!("CARGO_PKG_VERSION"),"instance":instance,"client_id":client_id,"work_directory":engine.work_directory(),"capabilities":["sync_stream_v1", "sync_delta_pack_v1","binary_transfer_v1","artifact_refs_v1","performance_metrics_v1",WORKSPACE_PATHS,crate::server_work::MANAGED_WORKSPACE,crate::storage::CAPABILITY],"name":sysinfo::System::host_name().unwrap_or_else(||"Macrun client".into())});
     wire::send(
         &mut out,
         &Control::Hello {
@@ -317,7 +402,7 @@ async fn session(conn: crate::transport::Connection, state: &Session) -> Result<
     loop {
         tokio::select! {
             m=rx.recv()=>{if let Control::Heartbeat{..}=m.ok_or_else(||anyhow::anyhow!("control closed"))?? {last=now();}},
-            stream=conn.accept_bi()=>{let (out,input)=stream?;let e=engine.clone();let c=conn.clone();let lock=sync_lock.clone();let source=connection_id.to_owned();tokio::spawn(async move {if handle(out,input,c,e,lock,source).await.is_err(){crate::logging::event("worker", "request_error", json!({"reason":"request_decode_or_transport_failed"}));}});},
+            stream=conn.accept_bi()=>{let (out,input)=stream?;let e=engine.clone();let c=conn.clone();let lock=sync_lock.clone();let source=connection_id.to_owned();let inventory=inventory.clone();tokio::spawn(async move {if handle(out,input,c,e,lock,source,inventory).await.is_err(){crate::logging::event("worker", "request_error", json!({"reason":"request_decode_or_transport_failed"}));}});},
             _=tick.tick()=>{connection.send_modify(|s|s.rtt_ms=conn.rtt().map(|r|r.as_millis() as u64));if now()-last>15000{conn.close(1u32.into(),b"heartbeat timeout");anyhow::bail!("heartbeat timeout");}wire::send(&mut out,&Control::Heartbeat{status:status.clone()}).await?;},
             _=conn.closed()=>break,
         }
@@ -331,6 +416,7 @@ async fn handle(
     engine: Arc<Engine>,
     lock: Arc<Mutex<()>>,
     source: String,
+    inventory: Arc<crate::storage::Inventory>,
 ) -> Result<()> {
     let mut task: Task =
         tokio::time::timeout(Duration::from_secs(30), wire::recv(&mut input)).await??;
@@ -351,6 +437,20 @@ async fn handle(
         {
             task.request.args["task_id"] = json!(scoped_id(&source, task_id));
         }
+    }
+    if matches!(
+        task.request.kind.as_str(),
+        "storage.report" | "storage.scan"
+    ) {
+        let reply = match inventory.reply(&task.request.kind, task.request.args, Some(&source)) {
+            Ok(value) => Reply::Status { value },
+            Err(error) => Reply::Error {
+                error: Fault::new("storage_error", error),
+            },
+        };
+        wire::send(&mut out, &reply).await?;
+        out.finish()?;
+        return Ok(());
     }
     let mut log = crate::logging::Operation::new("worker", &task.request.kind, &task.job_id);
     log.context(&task.request.args);

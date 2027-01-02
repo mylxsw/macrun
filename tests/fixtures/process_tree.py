@@ -16,8 +16,8 @@ if mode == 'platform':
     time.sleep(.1)
 elif mode in ('child', 'exec_child'):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    (root / 'child.json').write_text(json.dumps({'pid': os.getpid(), 'pgid': os.getpgrp()}))
     print('child output', flush=True)
+    (root / 'child.json').write_text(json.dumps({'pid': os.getpid(), 'pgid': os.getpgrp()}))
     if mode == 'exec_child':
         deadline = time.monotonic() + 10
         while not (root / 'exec-now').exists():
@@ -26,6 +26,8 @@ elif mode in ('child', 'exec_child'):
         os.execve('/bin/sleep', ['sleep', '30'], {})
     time.sleep(30)
 else:
+    # The Rust test can cancel as soon as the child publishes its PID.
+    print('parent output', flush=True)
     options = {'start_new_session': True}
     if mode == 'closed':
         options.update(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -39,6 +41,5 @@ else:
             child.wait()
             raise TimeoutError('child startup')
         time.sleep(.01)
-    print('parent output', flush=True)
     if mode in ('timeout', 'cancel', 'abort', 'recover', 'exec'):
         time.sleep(30)

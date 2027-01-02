@@ -133,6 +133,16 @@ pub fn tools() -> Vec<Value> {
             json!({}),
             &[],
         ),
+        {
+            let mut report = tool(
+                "storage_report",
+                "Read indexed disk usage from the server and connected workers. Use root and offset to page through entries. Limit zero returns root summaries.",
+                json!({"client_id":string,"root":string,"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":0,"maximum":100}}),
+                &[],
+            );
+            report["annotations"] = json!({"readOnlyHint":true});
+            report
+        },
         tool(
             "exec_start",
             "Start a worker-owned shell command. Optional wait_ms (up to 1000) returns a completed result when ready. Save task_id; poll task_get. Reuse the same UUID request_id after uncertain delivery, never a new ID. No implicit synchronization.",
@@ -407,6 +417,13 @@ async fn rpc_response(
                 if !valid {
                     Err((-32602, "missing required arguments".into()))
                 } else {
+                    if name == "storage_report"
+                        && args
+                            .get("client_id")
+                            .is_some_and(|value| !value.is_string())
+                    {
+                        return json!({"jsonrpc":"2.0","id":ident,"error":{"code":-32602,"message":"client_id must be a string"}});
+                    }
                     if name == "workspace_scratch"
                         && (!matches!(args["host"].as_str(), Some("worker" | "server"))
                             || !matches!(
