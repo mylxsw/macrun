@@ -1,6 +1,7 @@
 use crate::{
     config::Project,
     model::*,
+    storage::fleet::{self, Fleet},
     sync::{self, Entry},
     wire,
 };
@@ -29,8 +30,10 @@ struct Active {
     source: Option<Arc<crate::server_work::ScratchUse>>,
     reply: broadcast::Sender<Reply>,
 }
-#[derive(Default)]
 struct State {
+    fleet: Option<Arc<Fleet>>,
+    inventory: Arc<crate::storage::Inventory>,
+    refresh_fleet: Arc<tokio::sync::Notify>,
     peers: BTreeMap<String, Peer>,
     active: BTreeMap<String, Active>,
     transfers: BTreeMap<String, Value>,
@@ -136,12 +139,22 @@ pub async fn serve_with_storage(
     } else {
         None
     };
-    let state = Arc::new(Mutex::new(State::default()));
+
     roots.push(Root::builtin(data.clone(), Role::ServerData, None)?);
     if let Some(work) = &work_directory {
         roots.push(Root::builtin(work.clone(), Role::ServerWork, None)?);
     }
     let inventory = Inventory::with_policy(data.clone(), roots, "server", config.policy)?;
+    let state = Arc::new(Mutex::new(State {
+        inventory: inventory.clone(),
+        fleet: None,
+        refresh_fleet: Default::default(),
+        peers: Default::default(),
+        active: Default::default(),
+        transfers: Default::default(),
+        draining: false,
+        last: None,
+    }));
     let _log = match crate::storage::logs::configure(
         "server",
         &data,
@@ -211,6 +224,12 @@ pub async fn serve_with_storage(
             }
         })
     };
+    let sampler = tokio::spawn(sample_storage(
+        state.clone(),
+        inventory.clone(),
+        data.clone(),
+        stop.clone(),
+    ));
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         tokio::select! {
@@ -231,6 +250,7 @@ pub async fn serve_with_storage(
     stop.cancel();
     inventory_task.await?;
     maintenance.await?;
+    sampler.await?;
     state.lock().await.draining = true;
     let _ = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -247,6 +267,49 @@ pub async fn serve_with_storage(
     endpoint.close(0u32.into(), b"server shutdown");
     Ok(())
 }
+async fn sample_storage(
+    state: Shared,
+    inventory: Arc<crate::storage::Inventory>,
+    data: PathBuf,
+    stop: tokio_util::sync::CancellationToken,
+) {
+    let refresh = state.lock().await.refresh_fleet.clone();
+    loop {
+        // Coalesce bursts of reconnects and allow the initial scan to publish.
+        tokio::select! {_=stop.cancelled()=>return,_=tokio::time::sleep(Duration::from_secs(1))=>{}}
+        let req = Request {
+            kind: "storage.report".into(),
+            workspace: "/".into(),
+            args: json!({"limit":0}),
+        };
+        let result = tokio::select! {
+            _=stop.cancelled()=>return,
+            result=storage_request(req,&state,&inventory,None)=>result
+        };
+        let mut delay = 60;
+        if let Ok(report) = result {
+            if report["machines"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|m| m["index"]["indexed_at"].is_null()))
+            {
+                delay = 5;
+            }
+            let cache = data.clone();
+            let previous = state.lock().await.fleet.clone().unwrap_or_default();
+            if let Ok(fleet) =
+                wire::blocking(move || Fleet::sample(&cache, &report, &previous, now())).await
+            {
+                state.lock().await.fleet = Some(Arc::new(fleet));
+            }
+        }
+        tokio::select! {
+            _=stop.cancelled()=>return,
+            _=refresh.notified()=>{},
+            _=tokio::time::sleep(Duration::from_secs(delay))=>{}
+        }
+    }
+}
+
 async fn register(
     incoming: quinn::Incoming,
     state: Shared,
@@ -313,6 +376,9 @@ async fn register_connection(
         send.finish()?;
         return Ok(());
     }
+    let wants_fleet = status["capabilities"]
+        .as_array()
+        .is_some_and(|caps| caps.iter().any(|c| c == fleet::CAPABILITY));
     let client_id = status["client_id"].as_str().unwrap_or(&instance).to_owned();
     anyhow::ensure!(
         uuid::Uuid::parse_str(&client_id).is_ok(),
@@ -331,6 +397,7 @@ async fn register_connection(
             return Ok(());
         }
         wire::send(&mut send, &Control::Welcome { protocol: PROTOCOL }).await?;
+        s.refresh_fleet.notify_one();
         s.peers.insert(
             client_id.clone(),
             Peer {
@@ -342,7 +409,7 @@ async fn register_connection(
         );
     }
     crate::logging::event("server", "worker_connected", json!({"instance":instance}));
-    let mut metrics_sender = tokio::task::JoinSet::new();
+    let mut session_tasks = tokio::task::JoinSet::new();
     if state.lock().await.peers.get(&client_id).is_some_and(|p| {
         p.status["capabilities"]
             .as_array()
@@ -351,10 +418,27 @@ async fn register_connection(
         let conn = conn.clone();
         let data = data.clone();
         let client = client_id.clone();
-        metrics_sender.spawn(async move {
+        session_tasks.spawn(async move {
             loop {
                 drain_metrics(&conn, &data, &client).await;
                 tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+    }
+    if wants_fleet {
+        let state = state.clone();
+        let conn = conn.clone();
+        // One bounded stream at a time per authenticated peer. Keep heartbeats
+        // independent of slow reads and worker fan-out.
+        session_tasks.spawn(async move {
+            while let Ok((mut out, mut input)) = conn.accept_bi().await {
+                let _ = tokio::time::timeout(Duration::from_secs(8), async {
+                    let read = wire::recv::<_, fleet::Read>(&mut input).await?;
+                    let value = paired_storage(&state, read).await?;
+                    wire::send(&mut out, &value).await?;
+                    out.finish()
+                })
+                .await;
             }
         });
     }
@@ -366,19 +450,23 @@ async fn register_connection(
                 let mut s=state.lock().await;
                 if let Some(p)=s.peers.get_mut(&client_id){p.status=status;p.seen=now();}
             },_=>anyhow::bail!("unexpected control")}},
-            _=heartbeat.tick()=>{if state.lock().await.peers.get(&client_id).is_none_or(|p|now()-p.seen>15000){anyhow::bail!("heartbeat timeout");}wire::send(&mut send,&Control::Heartbeat{status:json!({})}).await?;},
+            _=heartbeat.tick()=>{
+                if state.lock().await.peers.get(&client_id).is_none_or(|p|now().saturating_sub(p.seen)>15000){anyhow::bail!("heartbeat timeout");}
+                wire::send(&mut send,&Control::Heartbeat{status:json!({(fleet::CAPABILITY):wants_fleet})}).await?;
+            },
             _=conn.closed()=>break,
         }}Ok(())
     }.await;
     conn.close(1u32.into(), b"control disconnected");
-    metrics_sender.abort_all();
-    while metrics_sender.join_next().await.is_some() {}
+    session_tasks.abort_all();
+    while session_tasks.join_next().await.is_some() {}
     let mut s = state.lock().await;
     if s.peers
         .get(&client_id)
         .is_some_and(|p| p.instance == instance)
     {
         s.peers.remove(&client_id);
+        s.refresh_fleet.notify_one();
     }
     drop(s);
     crate::logging::event(
@@ -824,6 +912,26 @@ async fn handle_cli(
         follow(socket, active, receiver).await
     }
 }
+async fn paired_storage(state: &Shared, read: fleet::Read) -> Result<Value> {
+    let inventory = state.lock().await.inventory.clone();
+    let query = crate::storage::Query::parse(read.query.clone())?;
+    anyhow::ensure!(!read.scan || query.root.is_none(), "scan takes no root");
+    if query.root.is_some() && read.client_id.is_none() {
+        return inventory.reply("storage.report", read.query, None);
+    }
+    let req = Request {
+        kind: if read.scan {
+            "storage.scan"
+        } else {
+            "storage.report"
+        }
+        .into(),
+        workspace: "/".into(),
+        args: read.query,
+    };
+    storage_request(req, state, &inventory, read.client_id).await
+}
+
 async fn storage_request(
     req: Request,
     state: &Shared,
@@ -904,6 +1012,17 @@ async fn storage_request(
                 }
             }
             Err(code) => errors.push(json!({"client_id":client_id,"code":code})),
+        }
+    }
+    if query.root.is_none() {
+        let snapshot = state.lock().await.fleet.clone();
+        for row in &mut machines {
+            if let Some(fleet) = &snapshot {
+                fleet.attach(row);
+            } else {
+                row["trend"] = json!([]);
+                row["trend_error"] = json!(false);
+            }
         }
     }
     machines.sort_by(|a, b| a["client_id"].as_str().cmp(&b["client_id"].as_str()));

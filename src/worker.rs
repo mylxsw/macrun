@@ -283,6 +283,7 @@ pub async fn worker_profiles_with_desktop(
         });
     }
     let disconnect = CancellationToken::new();
+    let wants_fleet = control.is_some();
     for (profile, endpoint, token, engine, connection) in jobs {
         let lock = sync_lock.clone();
         let stop = disconnect.clone();
@@ -293,6 +294,7 @@ pub async fn worker_profiles_with_desktop(
                 endpoint,
                 stop,
                 Session {
+                    wants_fleet,
                     opts: profile.options,
                     token,
                     instance: id(),
@@ -360,6 +362,7 @@ pub async fn worker_profiles_with_desktop(
     outcome
 }
 struct Session {
+    wants_fleet: bool,
     opts: Options,
     token: String,
     instance: String,
@@ -388,7 +391,7 @@ async fn run_connection(
             });
             session(conn, &state).await
         };
-        tokio::select! {r=attempt=>{connection.send_modify(|s|{s.state="disconnected".into();s.since=now();s.rtt_ms=None;s.error=r.as_ref().err().map(ToString::to_string);});},_=shutdown.cancelled()=>break}
+        tokio::select! {r=attempt=>{connection.send_modify(|s|{s.state="disconnected".into();s.fleet=None;s.since=now();s.rtt_ms=None;s.error=r.as_ref().err().map(ToString::to_string);});},_=shutdown.cancelled()=>break}
         tokio::select! {_=tokio::time::sleep(Duration::from_secs(retry))=>{},_=shutdown.cancelled()=>break}
         retry = (retry * 2).min(5);
     }
@@ -397,6 +400,7 @@ async fn run_connection(
 }
 async fn session(conn: crate::transport::Connection, state: &Session) -> Result<()> {
     let Session {
+        wants_fleet,
         opts,
         token,
         instance,
@@ -409,7 +413,13 @@ async fn session(conn: crate::transport::Connection, state: &Session) -> Result<
     } = state;
     let (mut out, mut input) = conn.open_bi().await?;
     out.set_priority(10)?;
-    let status = json!({"ready":true,"transport":conn.name(),"platform":std::env::consts::OS,"version":env!("CARGO_PKG_VERSION"),"instance":instance,"client_id":client_id,"work_directory":engine.work_directory(),"capabilities":["sync_stream_v1", "sync_delta_pack_v1","binary_transfer_v1","artifact_refs_v1","performance_metrics_v1",WORKSPACE_PATHS,crate::server_work::MANAGED_WORKSPACE,crate::storage::CAPABILITY,crate::storage::lifecycle::CAPABILITY],"name":sysinfo::System::host_name().unwrap_or_else(||"Macrun client".into())});
+    let mut status = json!({"ready":true,"transport":conn.name(),"platform":std::env::consts::OS,"version":env!("CARGO_PKG_VERSION"),"instance":instance,"client_id":client_id,"work_directory":engine.work_directory(),"capabilities":["sync_stream_v1", "sync_delta_pack_v1","binary_transfer_v1","artifact_refs_v1","performance_metrics_v1",WORKSPACE_PATHS,crate::server_work::MANAGED_WORKSPACE,crate::storage::CAPABILITY,crate::storage::lifecycle::CAPABILITY],"name":sysinfo::System::host_name().unwrap_or_else(||"Macrun client".into())});
+    if *wants_fleet {
+        status["capabilities"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(crate::storage::fleet::CAPABILITY));
+    }
     wire::send(
         &mut out,
         &Control::Hello {
@@ -446,7 +456,14 @@ async fn session(conn: crate::transport::Connection, state: &Session) -> Result<
     let mut last = now();
     loop {
         tokio::select! {
-            m=rx.recv()=>{if let Control::Heartbeat{..}=m.ok_or_else(||anyhow::anyhow!("control closed"))?? {last=now();}},
+            m=rx.recv()=>{if let Control::Heartbeat{status}=m.ok_or_else(||anyhow::anyhow!("control closed"))?? {
+                last=now();
+                if *wants_fleet {
+                    connection.send_modify(|s|{
+                        s.fleet=(status[crate::storage::fleet::CAPABILITY]==true).then(||crate::local::FleetReader(conn.clone()));
+                    });
+                }
+            }},
             stream=conn.accept_bi()=>{let (out,input)=stream?;let e=engine.clone();let c=conn.clone();let lock=sync_lock.clone();let source=connection_id.to_owned();let inventory=inventory.clone();tokio::spawn(async move {if handle(out,input,c,e,lock,source,inventory).await.is_err(){crate::logging::event("worker", "request_error", json!({"reason":"request_decode_or_transport_failed"}));}});},
             _=tick.tick()=>{connection.send_modify(|s|s.rtt_ms=conn.rtt().map(|r|r.as_millis() as u64));if now()-last>15000{conn.close(1u32.into(),b"heartbeat timeout");anyhow::bail!("heartbeat timeout");}wire::send(&mut out,&Control::Heartbeat{status:status.clone()}).await?;},
             _=conn.closed()=>break,

@@ -633,3 +633,212 @@ async fn storage_cleanup_round_trip_uses_cli_remote_worker_and_local_control() {
     worker.kill().await.unwrap();
     server.kill().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn paired_fleet_without_desktop_restart_disconnect_and_recovery() {
+    use macrun::{local, pairing, wire};
+    // Relative Unix socket names also work in long CI checkout paths.
+    let fixture = tempfile::tempdir_in(".").unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let socket = Path::new(root.file_name().unwrap()).join("a/s");
+    let data = root.join("server");
+    let store = data.join("storage-trends.json");
+    let addr = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    assert!(
+        command(&root, &["init", "--data", "server"])
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success()
+    );
+    let serve = || {
+        command(
+            &root,
+            &[
+                "--socket",
+                "s",
+                "serve",
+                "--listen",
+                &addr,
+                "--tcp-listen",
+                &tcp,
+                "--data",
+                "server",
+            ],
+        )
+        .stderr(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap()
+    };
+    let mut server = serve();
+    let timeout = Duration::from_secs(20);
+    until("server", timeout, || async {
+        root.join("s").exists().then_some(())
+    })
+    .await;
+    let worker = |id: &str, target: &str| {
+        command(
+            &root,
+            &[
+                "worker",
+                "--server",
+                target,
+                "--cert",
+                &format!("{id}.der"),
+                "--token-file",
+                &format!("{id}.key"),
+                "--data",
+                &format!("data-{id}"),
+                "--work-directory",
+                root.join(format!("work-{id}")).to_str().unwrap(),
+                "--control-socket",
+                &format!("{id}/s"),
+            ],
+        )
+        .stderr(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap()
+    };
+    let tcp_target = format!("tcp://{tcp}");
+    for (id, target) in [("a", &addr), ("b", &tcp_target)] {
+        let invite = pairing::create(&data, target.clone()).unwrap();
+        let (_, token) = pairing::exchange(&invite, &root.join(format!("{id}.der")))
+            .await
+            .unwrap();
+        wire::private_write(&root.join(format!("{id}.key")), token.as_bytes()).unwrap();
+        fs::create_dir_all(root.join(format!("work-{id}/example"))).unwrap();
+        fs::write(root.join(format!("work-{id}/example/data")), vec![7; 16384]).unwrap();
+    }
+    let mut a = worker("a", &addr);
+    let mut b = worker("b", &tcp_target);
+    let before: Value = until("independent server sampling", timeout, || async {
+        let history: Value = serde_json::from_slice(&fs::read(&store).ok()?).ok()?;
+        (history.as_object()?.len() == 3).then_some(history)
+    })
+    .await;
+    eprintln!("no Desktop or report reads: server + 2 paired worker histories persisted");
+    let request = |read: Value| {
+        local::request(
+            &socket,
+            "storage.fleet",
+            json!({"connection_id":"primary","read":read}),
+        )
+    };
+    let overview = || request(json!({"scan":false,"query":{"limit":0}}));
+    let read_count = |n: usize| async move {
+        until("paired report", timeout, || async {
+            let report = overview().await.ok()?;
+            (report["machines"].as_array()?.len() == n && report["errors"] == json!([]))
+                .then_some(report)
+        })
+        .await
+    };
+    let report = read_count(3).await;
+    let control = call(
+        &root,
+        &["--socket", "s", "storage", "report", "--limit", "0"],
+    )
+    .await;
+    assert_eq!(
+        report["machines"][0]["trend"],
+        control["machines"][0]["trend"]
+    );
+    let server_root = &control["machines"][0]["roots"][0]["path"];
+    let server_page = request(json!({"scan":false,"query":{"root":server_root,"limit":10}}))
+        .await
+        .unwrap();
+    assert_eq!(server_page["machines"].as_array().unwrap().len(), 1);
+    assert_eq!(server_page["machines"][0]["roots"][0]["path"], *server_root);
+    assert!(
+        local::request(
+            &socket,
+            "storage.fleet",
+            json!({"connection_id":"missing","read":{"scan":false,"query":{}}})
+        )
+        .await
+        .is_err()
+    );
+    for row in report["machines"].as_array().unwrap() {
+        let key = row["client_id"].as_str().unwrap_or("server");
+        assert_eq!(row["trend"][0]["used"], before[key][0]["used"]);
+        assert_eq!(row["summary"]["used"], before[key][0]["used"]);
+        assert!(row["summary"]["recoverable"].is_number());
+    }
+    let other = fs::read_to_string(root.join("data-b/client-id")).unwrap();
+    let result = request(
+        json!({"scan":false,"client_id":other,"query":{"root":root.join("work-b"),"limit":100}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["machines"][0]["roots"][0]["entry_count"], 1);
+    assert!(
+        request(json!({"scan":false,"query":{},"kind":"storage.clean"}))
+            .await
+            .is_err()
+    );
+    let bsocket = socket.parent().unwrap().parent().unwrap().join("b/s");
+    let tcp_report = local::request(
+        &bsocket,
+        "storage.fleet",
+        json!({"connection_id":"primary","read":{"scan":false,"query":{"limit":0}}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tcp_report["machines"].as_array().unwrap().len(), 3);
+    let refresh = request(json!({"scan":true,"client_id":other,"query":{"limit":0}}))
+        .await
+        .unwrap();
+    assert_eq!(refresh["machines"][0]["client_id"], other);
+    eprintln!(
+        "QUIC reader -> server -> TCP/TLS peer: usage, reclaimable, trend, root page, rescan OK; lifecycle rejected"
+    );
+    b.kill().await.unwrap();
+    read_count(2).await;
+    let mut b = worker("b", &tcp_target);
+    read_count(3).await;
+    server.kill().await.unwrap();
+    until("offline", timeout, || async {
+        overview().await.is_err().then_some(())
+    })
+    .await;
+    // Advance the fixture's previous observation into yesterday, without
+    // touching system time or production data.
+    let mut previous = before;
+    let yesterday = macrun::model::now() - 86_400_000;
+    for series in previous.as_object_mut().unwrap().values_mut() {
+        series[0]["indexed_at"] = json!(yesterday);
+        series[0]["source_index"] = json!(1);
+    }
+    wire::atomic_json(&store, &previous).unwrap();
+    let mut server = serve();
+    until("restart and history reload", timeout, || async {
+        let report = overview().await.ok()?;
+        let rows = report["machines"].as_array()?;
+        (rows.len() == 3
+            && rows.iter().all(|r| {
+                r["trend"].as_array().is_some_and(|t| {
+                    t.len() == 2 && t[0]["indexed_at"] == previous["server"][0]["indexed_at"]
+                })
+            }))
+        .then_some(())
+    })
+    .await;
+    eprintln!(
+        "disconnect 3 -> 2 -> 3; server down -> unavailable -> reconnected; 3 x 2 daily points"
+    );
+    a.kill().await.unwrap();
+    b.kill().await.unwrap();
+    server.kill().await.unwrap();
+}

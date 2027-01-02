@@ -17,6 +17,8 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConnectionState {
+    #[serde(skip)]
+    pub(crate) fleet: Option<FleetReader>,
     pub state: String,
     pub server: String,
     pub since: u64,
@@ -27,6 +29,7 @@ pub struct ConnectionState {
 impl ConnectionState {
     pub fn initial(server: String) -> Self {
         Self {
+            fleet: None,
             state: "connecting".into(),
             server,
             since: now(),
@@ -322,7 +325,9 @@ async fn handle(
         return Ok(());
     }
     let action = req["action"].as_str().unwrap_or("");
-    let r = if matches!(action, "storage.report" | "storage.scan") {
+    let r = if action == "storage.fleet" {
+        fleet_report(&connections, &req["args"]).await
+    } else if matches!(action, "storage.report" | "storage.scan") {
         match inventory {
             Some(inventory) => inventory.reply(action, req["args"].clone(), None),
             None => Err(anyhow::anyhow!("storage inventory unavailable")),
@@ -348,6 +353,36 @@ async fn handle(
     let reply = r.unwrap_or_else(|e| json!({"error":e.to_string()}));
     wire::send(&mut stream, &reply).await?;
     Ok(())
+}
+
+#[derive(Clone)]
+pub(crate) struct FleetReader(pub crate::transport::Connection);
+
+impl std::fmt::Debug for FleetReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FleetReader")
+    }
+}
+
+async fn fleet_report(connections: &[LocalConnection], args: &Value) -> Result<Value> {
+    let id = crate::files::string(args, "connection_id")?;
+    let connection = connections
+        .iter()
+        .find(|c| c.id == id)
+        .ok_or_else(|| anyhow::anyhow!("server_offline"))?;
+    let state = connection.connection.borrow().clone();
+    anyhow::ensure!(state.state == "connected", "server_offline");
+    let reader = state
+        .fleet
+        .ok_or_else(|| anyhow::anyhow!("fleet_unsupported"))?;
+    let read: crate::storage::fleet::Read = serde_json::from_value(args["read"].clone())?;
+    tokio::time::timeout(Duration::from_secs(9), async {
+        let (mut out, mut input) = reader.0.open_bi().await?;
+        wire::send(&mut out, &read).await?;
+        out.finish()?;
+        wire::recv(&mut input).await
+    })
+    .await?
 }
 
 async fn dispatch(

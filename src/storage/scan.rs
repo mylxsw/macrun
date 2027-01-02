@@ -277,6 +277,7 @@ impl Walk {
         if boundaries.contains(&path)
             || parent.path == cache
                 && (name == INDEX
+                    || name == fleet::FILE
                     || (name.as_encoded_bytes().starts_with(b"storage-index-")
                         && name.as_encoded_bytes().ends_with(b".tmp")))
         {
