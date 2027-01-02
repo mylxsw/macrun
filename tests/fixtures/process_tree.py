@@ -17,7 +17,11 @@ if mode == 'platform':
 elif mode in ('child', 'exec_child'):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     print('child output', flush=True)
-    (root / 'child.json').write_text(json.dumps({'pid': os.getpid(), 'pgid': os.getpgrp()}))
+    (root / 'child.json').write_text(json.dumps({
+        'pid': os.getpid(),
+        'pgid': os.getpgrp(),
+        'parent': os.getppid(),
+    }))
     if mode == 'exec_child':
         deadline = time.monotonic() + 10
         while not (root / 'exec-now').exists():

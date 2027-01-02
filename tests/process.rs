@@ -208,11 +208,24 @@ async fn dropping_execution_cleans_helpers_and_aborts_readers() {
         )
         .await
     });
-    let pid = fixture.ready().await;
+    fixture.ready().await;
+    let record = std::fs::read(fixture.0.path().join("child.json")).unwrap();
+    let child: serde_json::Value = serde_json::from_slice(&record).unwrap();
+    let groups: [i32; 2] =
+        ["parent", "pgid"].map(|key| child[key].as_i64().unwrap().try_into().unwrap());
+    assert!(groups.iter().all(|&group| group > 1));
     job.abort();
     assert!(job.await.unwrap_err().is_cancelled());
     tokio::time::timeout(Duration::from_secs(2), async {
-        while process::identity(pid).is_some() {
+        // The detached helper and the original group's leader are reaped
+        // independently. A zombie leader can still hold the process group.
+        loop {
+            if groups.iter().all(|&group| {
+                (unsafe { libc::kill(-group, 0) }) == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            }) {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         while rx.recv().await.is_some() {}
