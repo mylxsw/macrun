@@ -72,7 +72,7 @@ DMG 分发也不需要创建 App Store 商品页。
 
 ## 发布前版本准备
 
-当前候选版本为 `0.3.5`。发布新版本时先更新以下字段，并把修改合入 main：
+当前候选版本为 `0.3.6`。发布新版本时先更新以下字段，并把修改合入 main：
 
 - `Cargo.toml`、`desktop/src-tauri/Cargo.toml` 中本项目包版本。
 - `desktop/package.json`、`desktop/src-tauri/tauri.conf.json` 中版本。
@@ -82,8 +82,8 @@ DMG 分发也不需要创建 App Store 商品页。
 运行 `python3 scripts/release/release.py check --tag vX.Y.Z` 检查一致性。
 随后在 main 的该提交打标签并推送，再从 Actions 手动运行。标签必须包含本发布实现，
 旧标签不会自动获得新工作流脚本。签名身份和 bundle ID `dev.macrun.desktop` 保持稳定。
-GUL-293 的 `v0.3.4` 保留在原候选提交。修复合入后，在通过版本检查的 main
-提交上新建 `v0.3.5`，首次运行保持 `publish=false`，验收草稿和公证结果。
+GUL-293 的 `v0.3.4` 和 `v0.3.5` 保留在各自的原候选提交。修复合入后，在通过版本检查的 main
+提交上新建 `v0.3.6`，首次运行保持 `publish=false`，验收草稿和公证结果。
 
 ## 流水线与重试
 
@@ -91,6 +91,7 @@ GUL-293 的 `v0.3.4` 保留在原候选提交。修复合入后，在通过版�
 与两个 Linux 架构。macOS 内置 worker 和主程序分别检查架构，Tauri 完成应用签名，
 脚本完成应用公证／staple、DMG 创建／签名／公证／staple，以及挂载后验证。
 Linux 在 Debian 12 构建，真实 `.deb` 安装测试同时覆盖 Debian 12、Ubuntu 24.04。
+Linux 验证容器使用 Docker `--init`，由 PID 1 回收取消任务和重启 Worker 时产生的孤儿进程。
 
 仅所有任务成功后才创建草稿、上传六个安装文件、`release-manifest.json` 和
 `SHA256SUMS`，下载远端附件核对哈希后按 `publish` 参数决定是否正式发布。
