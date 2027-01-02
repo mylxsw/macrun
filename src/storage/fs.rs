@@ -133,13 +133,22 @@ impl<W: Write> Write for BoundedWrite<W> {
 }
 
 pub(super) fn write_index(dir: RawFd, name: &CStr, index: &super::Index) -> io::Result<()> {
+    write_cache(dir, name, index, super::MAX_INDEX_BYTES as usize)
+}
+
+pub(super) fn write_cache(
+    dir: RawFd,
+    name: &CStr,
+    index: &impl serde::Serialize,
+    limit: usize,
+) -> io::Result<()> {
     let temp = CString::new(format!("storage-index-{}.tmp", uuid::Uuid::new_v4())).unwrap();
     let fd = open_at(dir, &temp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
     let mut file = File::from(fd);
     let result = (|| {
         let mut writer = BoundedWrite {
             writer: BufWriter::with_capacity(64 * 1024, &mut file),
-            remaining: super::MAX_INDEX_BYTES as usize,
+            remaining: limit,
         };
         serde_json::to_writer(&mut writer, index)?;
         writer.flush()?;

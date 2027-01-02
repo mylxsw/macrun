@@ -931,3 +931,44 @@ fn retention_through_an_ancestor_alias_restores_to_the_owned_data_root() {
         swept.removed, swept.errors
     );
 }
+
+#[test]
+fn fleet_summary_matches_the_visible_cleanable_entries() {
+    let (_temp, path) = fixture();
+    let work = path.join("work");
+    stdfs::create_dir(&work).unwrap();
+    let inventory = Inventory::new(path, vec![root(&work, Role::ServerWork)], "server").unwrap();
+    scratch_fixture(&work, "expired", 16);
+    scratch_fixture(&work, "pending", 8);
+    scratch_fixture(&work, "kept", 1);
+    stdfs::create_dir(work.join("untracked")).unwrap();
+    publish(&inventory);
+    let summary = inventory.machine(
+        &Query {
+            limit: 0,
+            ..Default::default()
+        },
+        None,
+    );
+    let detail = inventory.machine(&Query::default(), None);
+    let entries: Vec<_> = detail["roots"][0]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|g| g["entries"].as_array().unwrap())
+        .filter(|e| e["cleanable"] == true)
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(summary["summary"]["cleanable_entries"], 1);
+    assert_eq!(
+        summary["summary"]["recoverable"],
+        entries[0]["physical_bytes"]
+    );
+    assert!(summary["summary"]["recoverable"].as_u64().unwrap() > 0);
+    assert_eq!(
+        summary["summary"]["used"],
+        detail["roots"][0]["usage"]["physical_bytes"]
+    );
+    assert_eq!(summary["roots"][0]["groups"], json!([]));
+    eprintln!("fixture physical summary: {}", summary["summary"]);
+}

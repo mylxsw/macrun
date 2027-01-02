@@ -26,6 +26,8 @@ export type Group = {
   entries: Entry[];
 };
 export type Root = {
+  missing?: boolean;
+  recoverable?: number;
   path: string;
   role: string;
   usage: Usage;
@@ -40,7 +42,13 @@ export type Root = {
   groups: Group[];
   next_offset: number | null;
 };
+export type Sample = { indexed_at: number; used: number; incomplete?: boolean };
 export type Machine = {
+  source?: string;
+  stale?: string;
+  trend?: Sample[];
+  trend_error?: boolean;
+  summary?: Omit<StorageSummary, "indexed_at">;
   name: string;
   role: string;
   client_id?: string;
@@ -150,7 +158,11 @@ export const stateLabel = (state: string) =>
     cleanable: tr("可清理"),
   })[state] ?? state;
 export const machineKey = (machine: Machine) =>
-  JSON.stringify([machine.role, machine.client_id ?? null]);
+  JSON.stringify([
+    machine.role,
+    machine.client_id ?? null,
+    ...(machine.source ? [machine.source] : []),
+  ]);
 export const groupKey = (group: Group) =>
   JSON.stringify([group.project, group.workspace]);
 export const pathName = (path: string) => path.split("/").pop() || path;
@@ -361,7 +373,7 @@ export function sortGroups(
 }
 
 export const rootUsageComplete = (root: Root) =>
-  root.complete && root.omitted_entries === 0;
+  root.complete && !root.missing && root.omitted_entries === 0;
 
 export function machinePhysicalUsage(machine: Machine) {
   return {
@@ -406,4 +418,27 @@ export function trayStorageLabel(
     : available
       ? tr("正在统计存储…")
       : tr("查看存储");
+}
+
+// The on-disk cutoff is rolling. The chart always spans today and the
+// preceding 29 UTC dates, including days without an observation.
+export function trendDays(points: Sample[] | undefined, now: number) {
+  const today = Math.floor(now / 86_400_000);
+  const days = Array.from({ length: 30 }, (_, i) => today - 29 + i);
+  const byDay = new Map<number, Sample>();
+  if (!Array.isArray(points)) return { days, byDay, malformed: true };
+  for (const p of points) {
+    if (
+      !p ||
+      !Number.isFinite(p.indexed_at) ||
+      !Number.isFinite(p.used) ||
+      p.used < 0
+    )
+      return { days, byDay, malformed: true };
+    const day = Math.floor(p.indexed_at / 86_400_000);
+    if (day < days[0] || day > today) continue;
+    const current = byDay.get(day);
+    if (!current || p.indexed_at > current.indexed_at) byDay.set(day, p);
+  }
+  return { days, byDay, malformed: false };
 }

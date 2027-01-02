@@ -1,6 +1,7 @@
 //! Read-only inventory. The only writes are private, replaceable index files.
 #[doc(hidden)]
 pub mod dedup;
+pub(crate) mod fleet;
 mod fs;
 pub(crate) mod lifecycle;
 pub(crate) mod logs;
@@ -281,7 +282,7 @@ impl Activity {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Query {
-    root: Option<String>,
+    pub(crate) root: Option<String>,
     offset: usize,
     limit: usize,
 }
@@ -379,6 +380,9 @@ impl Inventory {
         let mut totals = Breakdown::default();
         let policy =
             Policy::read(&self.cache, &self.defaults).unwrap_or_else(|_| self.defaults.clone());
+        let mut summary = fleet::Summary::default();
+        let overview = query.limit == 0 && query.root.is_none();
+        let time = now();
         let mut roots = Vec::new();
         if let Some(index) = &index {
             for indexed in &index.roots {
@@ -407,7 +411,20 @@ impl Inventory {
                         entry.scope.as_deref().is_none_or(|scope| scope == profile)
                     })
                 });
-                let entry_count = if profile.is_some() && !indexed.scopes.is_empty() {
+                let mut reclaimable = 0u64;
+                let entry_count = if overview {
+                    summary.used = summary.used.saturating_add(usage.physical_bytes);
+                    let mut count = 0;
+                    for entry in visible.clone() {
+                        count += 1;
+                        if lifecycle::recoverable(root, entry, &policy, time) {
+                            reclaimable = reclaimable.saturating_add(entry.usage.physical_bytes);
+                            summary.cleanable_entries += 1;
+                        }
+                    }
+                    summary.recoverable = summary.recoverable.saturating_add(reclaimable);
+                    count
+                } else if profile.is_some() && !indexed.scopes.is_empty() {
                     visible.clone().count()
                 } else {
                     indexed.entries.len()
@@ -446,7 +463,7 @@ impl Inventory {
                     "errors":indexed.errors,"skipped_active":indexed.skipped_active,
                     "skipped_mounts":indexed.skipped_mounts,"omitted_entries":indexed.omitted_entries,
                     "complete":indexed.errors==0 && indexed.skipped_active==0 && indexed.skipped_mounts==0,
-                    "entry_count":entry_count,"groups":groups,
+                    "entry_count":entry_count,"groups":groups,"recoverable":overview.then_some(reclaimable),
                     "next_offset":(query.limit != 0 && next < entry_count).then_some(next)
                 }));
             }
@@ -456,7 +473,7 @@ impl Inventory {
             "started_at":index.as_ref().map(|i|i.started_at),"indexed_at":indexed_at,
             "age_ms":indexed_at.map(|at|now().saturating_sub(at))},
             "scan":status,"scan_requested":self.requested.load(Ordering::Relaxed),
-            "categories":totals,"roots":roots})
+            "categories":totals,"roots":roots,"summary":(overview && indexed_at.is_some()).then_some(summary)})
     }
 
     pub(crate) fn trigger(&self) {

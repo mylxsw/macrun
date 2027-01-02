@@ -2005,7 +2005,7 @@ function App() {
           </RetainedPage>
         )}
         {page === "storage" && (
-          <StoragePage onSettings={() => setPage("settings")} />
+          <StoragePage servers={servers} onSettings={() => setPage("settings")} />
         )}
         {visited.includes("settings") && (
           <RetainedPage locale={locale} active={page === "settings"}>

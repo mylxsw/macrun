@@ -1290,15 +1290,26 @@ impl Inventory {
     }
 }
 
+fn report_evaluation(root: &Root, entry: &Entry, policy: &Policy, time: u64) -> Option<Evaluation> {
+    (entry.marker.is_some()
+        || archive(root, Path::new(&entry.path))
+        || entry.protection.management.is_some()
+        || matches!(entry.kind, Kind::MirrorState))
+    .then(|| evaluate(root, entry, policy, time, false, false))
+}
+
+// Match the Desktop estimate without materializing every entry as JSON.
+pub(super) fn recoverable(root: &Root, entry: &Entry, policy: &Policy, time: u64) -> bool {
+    matches!(entry.category, Category::Managed)
+        && entry.complete
+        && entry.state != State::Active
+        && report_evaluation(root, entry, policy, time).map_or(entry.cleanable, |e| !e.protected)
+}
+
 pub(super) fn report_entry(root: &Root, entry: &Entry, policy: &Policy) -> Value {
     let mut value = json!(entry);
     value.as_object_mut().unwrap().remove("protection");
-    let evaluation = evaluate(root, entry, policy, now(), false, false);
-    if entry.marker.is_some()
-        || archive(root, Path::new(&entry.path))
-        || entry.protection.management.is_some()
-        || matches!(entry.kind, Kind::MirrorState)
-    {
+    if let Some(evaluation) = report_evaluation(root, entry, policy, now()) {
         value["cleanable"] = json!(!evaluation.protected);
         value["reason"] = json!(evaluation.rule);
         if evaluation.state == "pending_reclaim" {

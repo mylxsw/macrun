@@ -265,6 +265,43 @@ root. `macrun storage scan` requests an asynchronous, bounded refresh. Reports
 include index age and scan status. Scans skip symlink targets and report gaps
 from active paths, permission errors and mount boundaries.
 
+### Storage history
+
+While the server is running it polls the existing indexes on startup, after
+connection changes and roughly once a minute. It never requests a scan for
+history. Each server and connected worker has one latest physical-byte
+observation per UTC day, keyed by server or persistent worker ID. Repeated
+reads of the same index do not create another point. Missing indexes and
+failed reports leave gaps. Incomplete measurements carry an indicator.
+
+The server atomically replaces its private `storage-trends.json` in the data
+directory. Only IDs, observation and index timestamps, used bytes and the
+incomplete flag are stored. Reads exclude points aged 30 × 24 hours or more.
+Sampling also removes them from disk, including for disconnected workers.
+The chart shows today and 29 preceding UTC dates. The file is bounded to
+256 identities and 2 MiB. A capacity or I/O failure marks the trend unavailable
+without blocking inventory. If the cache is invalid, protect the original and
+repair or restore it before the next poll. The sampler retries automatically.
+
+Desktop uses the same authenticated worker connection (QUIC or TCP/TLS).
+The `storage_fleet_v1` capability allows paired clients to see the server's
+index and connected workers' reports, including paths and project names visible
+to this server. Pair only devices trusted with that information. The private
+worker operation `storage.fleet` takes a connection ID and a report query or
+rescan flag. It cannot forward arbitrary operations. Older servers lack this
+capability. An accessible server socket remains available under Advanced.
+Older workers can lack recoverable estimates. Separate server groups may
+contain the same worker, so their numbers are not added together. Offline rows
+use the last report in the current view. Local Desktop samples stay separate.
+
+`macrun storage report --limit 0` returns a machine `summary` and per-root
+`recoverable` bytes for completed indexes. A server report without a root
+filter also returns `trend` and `trend_error`. A trend timestamp is the server
+observation time, while the current index timestamp comes from the source.
+Estimates use the same profile, policy and protection checks as the inventory.
+
+### Lifecycle commands
+
 Lifecycle commands address the server by default. Pass the global `--client ID`
 to address a worker through the server. For the worker's private control
 interface, use `--socket PATH` and pass `--local` to the storage subcommand.

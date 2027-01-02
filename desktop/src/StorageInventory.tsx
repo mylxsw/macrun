@@ -24,6 +24,8 @@ import {
   type Root,
   type StorageCall,
   type Totals,
+  type Sample,
+  trendDays,
 } from "./storageModel";
 import {
   count,
@@ -36,7 +38,7 @@ import {
   type Resource,
 } from "./storageViews";
 
-function readHistory(): Record<string, Totals[]> {
+function readHistory(): Record<string, Sample[]> {
   try {
     const value: unknown = JSON.parse(
       localStorage.getItem("macrun.storage.history") ?? "{}",
@@ -48,7 +50,7 @@ function readHistory(): Record<string, Totals[]> {
         .map(([key, samples]) => [
           key,
           samples.filter(
-            (sample: Totals) =>
+            (sample: Sample) =>
               sample &&
               Number.isFinite(sample.indexed_at) &&
               Number.isFinite(sample.used),
@@ -60,13 +62,27 @@ function readHistory(): Record<string, Totals[]> {
   }
 }
 const dayMs = 86_400_000;
-export function Trend({ id, totals }: { id: string; totals?: Totals }) {
+export function Trend({
+  id,
+  totals,
+  remote,
+  points,
+  failed,
+  incomplete,
+}: {
+  id: string;
+  totals?: Totals;
+  remote: boolean;
+  points?: Sample[];
+  failed?: boolean;
+  incomplete: boolean;
+}) {
   const [history, setHistory] = useState(readHistory);
   useEffect(() => {
-    if (!totals) return;
+    if (remote || !totals) return;
     const current = readHistory();
     const day = Math.floor(totals.indexed_at / dayMs);
-    const recent: Record<string, Totals[]> = {};
+    const recent: Record<string, Sample[]> = {};
     for (const [key, samples] of Object.entries(current)) {
       const fresh = samples.filter(
         (sample) => Date.now() - sample.indexed_at < 30 * dayMs,
@@ -75,9 +91,9 @@ export function Trend({ id, totals }: { id: string; totals?: Totals }) {
     }
     recent[id] = [
       ...(recent[id] ?? []).filter(
-        (sample: Totals) => Math.floor(sample.indexed_at / dayMs) !== day,
+        (sample: Sample) => Math.floor(sample.indexed_at / dayMs) !== day,
       ),
-      totals,
+      { indexed_at: totals.indexed_at, used: totals.used, incomplete },
     ].sort((a, b) => a.indexed_at - b.indexed_at);
     setHistory(recent);
     try {
@@ -85,37 +101,66 @@ export function Trend({ id, totals }: { id: string; totals?: Totals }) {
     } catch {
       /* Current samples can still be shown. */
     }
-  }, [id, totals]);
-  const samples = (history[id] ?? []).filter(
-    (sample) => Date.now() - sample.indexed_at < 30 * dayMs,
-  );
-  if (!samples.length) return null;
-  const max = Math.max(1, ...samples.map((sample) => sample.used));
-  const first = samples[0],
-    last = samples[samples.length - 1];
+  }, [id, totals, remote, incomplete]);
+  const samples = remote ? points : (history[id] ?? []);
+  const { malformed, days, byDay } = trendDays(samples, Date.now());
+  const recorded = days.flatMap((day) => byDay.get(day) ?? []);
+  const max = Math.max(1, ...recorded.map((p) => p.used));
+  const label = (day: number) =>
+    new Date(day * dayMs).toISOString().slice(0, 10);
+  const description = (day: number, s: Sample) =>
+    tr("{0}：{1}", label(day), physicalUsage(s.used, !s.incomplete)) +
+    (s.incomplete ? " · " + tr("统计不完整") : "");
   return (
     <details className="storage-trend">
       <summary>{tr("近 30 天占用趋势")}</summary>
-      <p>{tr("按此应用读取报告的日期记录。")}</p>
-      <div className="storage-bars" aria-hidden="true">
-        {samples.map((sample) => (
-          <span
-            key={sample.indexed_at}
-            title={tr("{0}：{1}", date(sample.indexed_at), bytes(sample.used))}
-            style={{ height: Math.max(4, (sample.used / max) * 100) + "%" }}
-          />
-        ))}
-      </div>
-      <div className="storage-trend-range">
-        <span>
-          {date(first.indexed_at)} · {bytes(first.used)}
-        </span>
-        {first !== last && (
-          <span>
-            {date(last.indexed_at)} · {bytes(last.used)}
-          </span>
-        )}
-      </div>
+      <p>
+        {remote
+          ? tr("服务器每日记录 · UTC")
+          : tr("按此应用读取报告的日期记录。") + " UTC"}
+      </p>
+      {failed || malformed ? (
+        <p>{tr("趋势读取失败")}</p>
+      ) : (
+        <>
+          <p>
+            {tr("已记录 {0} 天", recorded.length)}
+            {recorded.some((p) => p.incomplete) &&
+              " · " + tr("带标记的日期统计不完整")}
+          </p>
+          <div
+            className="storage-bars"
+            role="img"
+            aria-label={
+              recorded.length
+                ? recorded
+                    .map((p) =>
+                      description(Math.floor(p.indexed_at / dayMs), p),
+                    )
+                    .join("，")
+                : tr("已记录 {0} 天", 0)
+            }
+          >
+            {days.map((day) => {
+              const p = byDay.get(day);
+              return p ? (
+                <span
+                  key={day}
+                  className={p.incomplete ? "incomplete" : ""}
+                  title={description(day, p)}
+                  style={{ height: Math.max(3, (p.used / max) * 100) + "%" }}
+                />
+              ) : (
+                <span key={day} style={{ height: 0 }} />
+              );
+            })}
+          </div>
+          <div className="storage-trend-range">
+            <span>{label(days[0])}</span>
+            <span>{label(days[29])}</span>
+          </div>
+        </>
+      )}
     </details>
   );
 }
@@ -166,12 +211,16 @@ export function MachineSummary({
               onClick={openRecoverable}
               aria-label={tr("查看可清理条目")}
             >
-              <strong>{bytes(totals.value.recoverable)}</strong>
+              <strong>
+                {physicalUsage(totals.value.recoverable, usage.complete)}
+              </strong>
               <ChevronRight size={16} aria-hidden />
             </button>
           ) : (
             <strong>
-              {totals.value ? bytes(totals.value.recoverable) : "—"}
+              {totals.value
+                ? physicalUsage(totals.value.recoverable, usage.complete)
+                : "—"}
             </strong>
           )}
           <small>

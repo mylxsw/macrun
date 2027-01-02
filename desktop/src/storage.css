@@ -454,3 +454,25 @@
   visibility: hidden;
   padding-inline: 12px;
 }
+
+.storage-stale > :not(button) {
+  color: var(--muted);
+  font-weight: normal;
+}
+.storage-bars .incomplete {
+  position: relative;
+}
+.storage-bars .incomplete::after {
+  content: "*";
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  color: var(--muted);
+}
+.storage-bars {
+  margin-top: 18px;
+}
+.storage-advanced {
+  color: var(--muted);
+  margin-bottom: 12px;
+}
