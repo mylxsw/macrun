@@ -272,7 +272,7 @@
   color: var(--muted);
 }
 .storage-filters input[type="search"],
-.storage-filters select {
+.storage-select select {
   appearance: none;
   box-sizing: border-box;
   height: 32px;
@@ -289,6 +289,8 @@
   position: relative;
   display: inline-flex;
   align-items: center;
+  max-width: 100%;
+  min-width: 0;
 }
 .storage-select select {
   width: auto;

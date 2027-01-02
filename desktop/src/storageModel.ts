@@ -296,7 +296,13 @@ export function sortGroups(
         (sum, entry) => sum + (isRecoverable(entry) ? entry.physical_bytes : 0),
         0,
       );
-      return { ...group, entries, physical, recoverable };
+      return {
+        ...group,
+        entries,
+        physical,
+        recoverable,
+        complete: entries.every((entry) => entry.complete),
+      };
     })
     .filter((group) => group.entries.length)
     .sort(

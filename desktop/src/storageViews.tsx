@@ -67,6 +67,11 @@ export function Feedback({
   );
 }
 
+export function physicalUsage(bytesUsed: number, complete: boolean) {
+  if (complete) return bytes(bytesUsed);
+  return bytesUsed > 0 ? tr("至少 {0}", bytes(bytesUsed)) : tr("未统计");
+}
+
 export function UsageText({
   usage,
   complete = true,
@@ -78,18 +83,11 @@ export function UsageText({
     usage.physical_bytes || usage.logical_bytes || usage.file_count;
   if (!complete && !measured)
     return <small className="storage-usage">{tr("未统计")}</small>;
-  const size = bytes(usage.physical_bytes);
   const files = count(usage.file_count);
   const logical = bytes(usage.logical_bytes);
   return (
     <span className="storage-usage">
-      <strong>
-        {complete
-          ? size
-          : usage.physical_bytes > 0
-            ? tr("至少 {0}", size)
-            : tr("未统计")}
-      </strong>
+      <strong>{physicalUsage(usage.physical_bytes, complete)}</strong>
       <small>
         {complete
           ? usage.file_count === 1

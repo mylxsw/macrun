@@ -29,6 +29,7 @@ import {
   Feedback,
   Pager,
   pageSize,
+  physicalUsage,
   UsageText,
   type Resource,
 } from "./storageViews";
@@ -451,7 +452,9 @@ export function RootEntries({
                             )}
                       </small>
                     </span>
-                    <strong>{bytes(item.physical)}</strong>
+                    <strong>
+                      {physicalUsage(item.physical, item.complete)}
+                    </strong>
                     <ChevronRight size={15} aria-hidden />
                   </button>
                 ))

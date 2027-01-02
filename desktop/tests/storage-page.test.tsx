@@ -386,3 +386,108 @@ test("refreshes an estimate on index change and gives other failures a retry", a
   fireEvent.click(screen.getByRole("button", { name: "Retry" }));
   expect(await screen.findByText("1 eligible for cleanup")).toBeTruthy();
 });
+
+test("shows unknown, partial, and complete zero usage accurately in workspace rows", async () => {
+  const unmeasured: Entry = {
+    ...locked,
+    complete: false,
+    physical_bytes: 0,
+    logical_bytes: 0,
+    file_count: 0,
+  };
+  const measured = {
+    ...entry,
+    physical_bytes: 0,
+    logical_bytes: 0,
+    file_count: 0,
+  };
+  const data = report([unmeasured, entry, measured]);
+  start(
+    vi.fn(async (action: string) => {
+      if (action === "storage.report") return data.overview;
+      if (action === "storage.root_page")
+        return {
+          groups: [
+            {
+              project: "Unmeasured workspace",
+              workspace: null,
+              entries: [unmeasured],
+            },
+            {
+              project: "Partial workspace",
+              workspace: null,
+              entries: [unmeasured, entry],
+            },
+            {
+              project: "Empty workspace",
+              workspace: null,
+              entries: [measured],
+            },
+          ],
+          next_offset: null,
+        };
+      return {};
+    }),
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: /Worker workspace/ }),
+  );
+  const unmeasuredRow = await screen.findByRole("button", {
+    name: /Unmeasured workspace/,
+  });
+  const partialRow = screen.getByRole("button", { name: /Partial workspace/ });
+  const emptyRow = screen.getByRole("button", { name: /Empty workspace/ });
+  expect(within(unmeasuredRow).getByText("Not measured")).toBeTruthy();
+  expect(within(partialRow).getByText("At least 4.00 KiB")).toBeTruthy();
+  expect(within(emptyRow).getByText("0 B")).toBeTruthy();
+});
+
+test("explains low disk space cleanup before saving automatic maintenance", async () => {
+  const data = report();
+  const call = vi.fn(async (action: string) => {
+    if (action === "storage.report") return data.overview;
+    if (action === "storage.policy")
+      return {
+        policy: {
+          automatic: false,
+          allow_request_replay: false,
+          keep_notice_days: 7,
+          keep_expiry_days: 14,
+          archive_days: 14,
+          adopted_days: 14,
+          trash_days: 7,
+          tombstone_days: 90,
+          mirror_days: 30,
+          log_max_mib: 64,
+          log_copies: 3,
+          pressure_percent: 15,
+          pressure_gib: 20,
+        },
+      };
+    return {};
+  });
+  start(call);
+  fireEvent.click(screen.getByRole("button", { name: "Policy" }));
+  fireEvent.click(
+    await screen.findByRole("checkbox", {
+      name: "Automatic maintenance and disk pressure guard",
+    }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Save storage policy" }));
+  const confirmation = await screen.findByRole("dialog", {
+    name: "Save storage policy",
+  });
+  expect(confirmation.textContent).toContain(
+    "Expired items move to Trash automatically.",
+  );
+  expect(confirmation.textContent).toContain(
+    "have been idle for more than 1 hour",
+  );
+  expect(confirmation.textContent).toContain(
+    "Pinned and retained items are protected from early cleanup",
+  );
+  expect(call).not.toHaveBeenCalledWith(
+    "storage.policy",
+    expect.objectContaining({ policy: expect.anything() }),
+  );
+});

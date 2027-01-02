@@ -1195,5 +1195,6 @@
   "暂时无法计算": "Calculation unavailable",
   "已移入回收站": "Moved to Trash",
   "本机执行器": "Local worker",
-  "开启自动维护后，符合策略的到期条目会自动移入回收站。": "Automatic maintenance moves eligible expired items to Trash."
+  "开启后，到期条目会自动移入回收站。磁盘空间不足时，闲置超过 1 小时的临时工作区、已采纳的归档和目录即使未到期，也可能被移入回收站。已固定和设为保留的条目不会因磁盘空间不足被提前回收。": "Expired items move to Trash automatically. When disk space is low, scratch workspaces, adopted archives, and adopted directories that have been idle for more than 1 hour may also move to Trash before they expire. Pinned and retained items are protected from early cleanup due to low disk space.",
+  "storage.single-purge::将永久清空预览中的 {0} 项，预计释放 {1}。清空后无法恢复。": "Permanently delete the {0} previewed item and free an estimated {1}. This cannot be undone."
 }

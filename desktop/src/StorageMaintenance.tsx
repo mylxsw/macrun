@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { ChevronDown } from "lucide-react";
 import { useState } from "react";
 import { tr } from "./i18n.mjs";
 import { bytes } from "./Performance";
@@ -109,11 +110,17 @@ export function Trash({
         body: (
           <>
             <p>
-              {tr(
-                "将永久清空预览中的 {0} 项，预计释放 {1}。清空后无法恢复。",
-                count(reviewed.length),
-                bytes(physical),
-              )}
+              {reviewed.length === 1
+                ? tr(
+                    "storage.single-purge::将永久清空预览中的 {0} 项，预计释放 {1}。清空后无法恢复。",
+                    count(reviewed.length),
+                    bytes(physical),
+                  )
+                : tr(
+                    "将永久清空预览中的 {0} 项，预计释放 {1}。清空后无法恢复。",
+                    count(reviewed.length),
+                    bytes(physical),
+                  )}
             </p>
             <TrashPreview items={reviewed} />
           </>
@@ -232,22 +239,25 @@ export function Audit({
     <>
       <label className="storage-controls">
         {tr("审计目录")}{" "}
-        <select
-          value={root}
-          onChange={(event) => {
-            setRoot(event.target.value);
-            setCursors([null]);
-          }}
-        >
-          <option value="">{tr("主审计记录")}</option>
-          {Array.from(
-            new Set([...(page?.roots ?? []), ...(root ? [root] : [])]),
-          ).map((path) => (
-            <option key={path} value={path}>
-              {path}
-            </option>
-          ))}
-        </select>
+        <span className="storage-select">
+          <select
+            value={root}
+            onChange={(event) => {
+              setRoot(event.target.value);
+              setCursors([null]);
+            }}
+          >
+            <option value="">{tr("主审计记录")}</option>
+            {Array.from(
+              new Set([...(page?.roots ?? []), ...(root ? [root] : [])]),
+            ).map((path) => (
+              <option key={path} value={path}>
+                {path}
+              </option>
+            ))}
+          </select>
+          <ChevronDown size={13} aria-hidden />
+        </span>
       </label>
       {resource.error ? (
         <Feedback error>{resource.error}</Feedback>
@@ -373,7 +383,7 @@ export function PolicySettings({
                   <p>
                     {(update.automatic ?? policy.automatic)
                       ? tr(
-                          "开启自动维护后，符合策略的到期条目会自动移入回收站。",
+                          "开启后，到期条目会自动移入回收站。磁盘空间不足时，闲置超过 1 小时的临时工作区、已采纳的归档和目录即使未到期，也可能被移入回收站。已固定和设为保留的条目不会因磁盘空间不足被提前回收。",
                         )
                       : tr("保存后执行器将按新阈值检查到期条目。")}
                   </p>
