@@ -401,6 +401,14 @@ static NSColor *toneColor(NSString *tone) {
         [self add:[self clickable:[self row:@[today, [self spacer], chevron] spacing:6] action:@{@"action":@"open",@"route":@"tasks"} label:[self localized:@"查看今天的活动"]] inset:Inset - 8];
     }
     [self separator];
+    NSTextField *storage = [self keep:[self text:m[@"storage"] size:11.5 weight:NSFontWeightRegular] as:@"storage"];
+    storage.textColor = NSColor.secondaryLabelColor;
+    NSTextField *storageChevron = [self text:@"›" size:13 weight:NSFontWeightRegular];
+    storageChevron.textColor = NSColor.tertiaryLabelColor;
+    MacrunRow *storageRow = [self clickable:[self row:@[storage, [self spacer], storageChevron] spacing:6]
+        action:@{@"action":@"open",@"route":@"storage"} label:storage.stringValue];
+    self.controls[@"storage-row"] = storageRow;
+    [self add:storageRow inset:Inset - 8];
     for (NSArray *item in @[@[@"pause", [self localized:@"接收新任务"]], @[@"desktop", [self localized:@"允许 Agent 操作桌面"]]]) {
         NSTextField *label = [self text:item[1] size:13 weight:NSFontWeightRegular];
         NSSwitch *toggle = [NSSwitch new];
@@ -443,6 +451,8 @@ static NSColor *toneColor(NSString *tone) {
     [self setText:@"title" value:model[@"title"]];
     [self setText:@"subtitle" value:model[@"subtitle"]];
     [self setText:@"today" value:model[@"today"]];
+    [self setText:@"storage" value:model[@"storage"]];
+    ((MacrunRow *)self.controls[@"storage-row"]).label = model[@"storage"];
     self.controls[@"dot"].layer.backgroundColor = toneColor(model[@"tone"]).CGColor;
     NSArray *rows = model[@"rows"];
     for (NSUInteger i = 0; i < rows.count; i++) {

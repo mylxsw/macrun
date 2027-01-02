@@ -381,6 +381,20 @@ fn tier_label(tier: &str) -> &'static str {
 }
 
 /// Builds the panel model. `now` is milliseconds since the Unix epoch.
+fn storage_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    for unit in ["KiB", "MiB", "GiB", "TiB"] {
+        value /= 1024.0;
+        if value < 1024.0 || unit == "TiB" {
+            return format!("{value:.1} {unit}");
+        }
+    }
+    unreachable!()
+}
+
 pub fn presentation(v: &Value, pending: Vec<String>, error: String, now: u64) -> Value {
     let available = !v.is_null();
     let tasks: Vec<&Value> = v["tasks"]
@@ -694,6 +708,14 @@ pub fn presentation(v: &Value, pending: Vec<String>, error: String, now: u64) ->
     "退出 Macrun":tr("退出 Macrun"),
     "正在请求执行器…":tr("正在请求执行器…"),
     "Macrun · 快捷面板":tr("Macrun · 快捷面板")}),
+        "storage": match v["storage_inventory"]["used"].as_u64() {
+            Some(used) => crate::tr_format("{0} 占用 · {1} 可回收 · {2} 待回收", &[
+                storage_bytes(used),
+                storage_bytes(v["storage_inventory"]["recoverable"].as_u64().unwrap_or(0)),
+                v["storage_inventory"]["pending"].to_string(),
+            ]),
+            None => tr("查看存储").to_owned(),
+        },
         "tone": tone,
         "title": title,
         "subtitle": subtitle,

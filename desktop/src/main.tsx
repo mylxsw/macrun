@@ -16,6 +16,8 @@ import { CommandPreview } from "./CommandPreview";
 import { health as readHealth } from "./health";
 import { clock, dayLabel, lastLine, serverViews, taskDuration } from "./format";
 import { SettingsPage } from "./SettingsPage";
+import { StoragePage } from "./StoragePage";
+import { trayStorageLabel } from "./storageModel";
 import { useTaskHistory, useReplayHistory } from "./taskHistory";
 import "./task-history.css";
 import appIcon from "./assets/macrun-icon.png";
@@ -229,6 +231,7 @@ function App() {
         "access",
         "desktop",
         "settings",
+        "storage",
       ].includes(next)
     )
       return;
@@ -925,6 +928,12 @@ function App() {
               <span className="push">›</span>
             </button>
           )}
+          <section className="tray-section">
+            <button className="tray-storage" onClick={() => jump("storage")}>
+              {trayStorageLabel(snapshot?.storage_inventory)}
+              <ChevronRight size={14} aria-hidden />
+            </button>
+          </section>
           <section className="tray-section tray-switches">
             <label className="tray-switch">
               <span className="grow">{tr("接收新任务")}</span>
@@ -1095,8 +1104,10 @@ function App() {
             </button>
           )}
           <button
-            className={`v4-side-server settings ${page === "settings" ? "on" : ""}`}
-            aria-current={page === "settings" ? "page" : undefined}
+            className={`v4-side-server settings ${page === "settings" || page === "storage" ? "on" : ""}`}
+            aria-current={
+              page === "settings" || page === "storage" ? "page" : undefined
+            }
             onClick={() => setPage("settings")}
           >
             <SettingsIcon size={15} />
@@ -1993,6 +2004,9 @@ function App() {
             />
           </RetainedPage>
         )}
+        {page === "storage" && (
+          <StoragePage onSettings={() => setPage("settings")} />
+        )}
         {visited.includes("settings") && (
           <RetainedPage locale={locale} active={page === "settings"}>
             <SettingsPage
@@ -2005,6 +2019,7 @@ function App() {
               refresh={refresh}
               setError={setError}
               onPair={beginPairing}
+              onStorage={() => setPage("storage")}
               manualOpen={manualOpen}
             />
           </RetainedPage>
