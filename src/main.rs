@@ -49,6 +49,9 @@ enum Cmd {
         /// Server work directory for downloads and managed scratch folders. Defaults to <data>/work.
         #[arg(long)]
         work_directory: Option<PathBuf>,
+        /// Server TOML configuration with an optional [storage] table.
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
     Worker {
         #[arg(long, required_unless_present = "connections")]
@@ -73,6 +76,9 @@ enum Cmd {
         /// Private local control socket for the desktop application.
         #[arg(long)]
         control_socket: Option<PathBuf>,
+        /// Desktop application data directory included in inventory.
+        #[arg(long, hide = true)]
+        desktop_data: Option<PathBuf>,
         /// Stop the worker and its tasks when the desktop parent closes stdin.
         #[arg(long)]
         parent_pipe: bool,
@@ -80,6 +86,11 @@ enum Cmd {
     /// Expose generic tools to Claude Code using stdio MCP.
     Mcp,
     Status,
+    /// Inspect indexed storage usage or request a background refresh.
+    Storage {
+        #[command(subcommand)]
+        operation: StorageCmd,
+    },
     /// Call any generic operation with JSON arguments (e.g. file.read, mcp.tools).
     Call {
         operation: String,
@@ -181,6 +192,30 @@ enum Cmd {
         remote: Option<String>,
     },
 }
+#[derive(Subcommand)]
+enum StorageCmd {
+    /// Read the latest stored report.
+    Report(StorageArgs),
+    /// Queue a bounded background refresh and return the latest report.
+    Scan(StorageArgs),
+}
+
+#[derive(clap::Args)]
+struct StorageArgs {
+    /// Use the worker control socket given by --socket.
+    #[arg(long, conflicts_with = "client")]
+    local: bool,
+    /// Select an exact root from a report for a larger entry page.
+    #[arg(long)]
+    root: Option<String>,
+    /// Start the entry page at this offset within --root.
+    #[arg(long, requires = "root", default_value_t = 0)]
+    offset: usize,
+    /// Maximum entries per root. Zero returns summaries only.
+    #[arg(long, default_value_t = 8)]
+    limit: usize,
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(e) = entry().await {
@@ -292,17 +327,30 @@ async fn entry() -> anyhow::Result<()> {
             tcp_listen,
             data,
             work_directory,
+            config,
         } => {
             let work_directory = match work_directory {
                 Some(path) => path,
                 None => std::path::absolute(data.join("work"))?,
             };
-            return macrun::server::serve_with_options(
+            #[derive(Default, serde::Deserialize)]
+            #[serde(default, deny_unknown_fields)]
+            struct ServerConfig {
+                storage: macrun::storage::Config,
+            }
+            let config: ServerConfig = config
+                .map(|path| -> anyhow::Result<_> {
+                    Ok(toml::from_str(&std::fs::read_to_string(path)?)?)
+                })
+                .transpose()?
+                .unwrap_or_default();
+            return macrun::server::serve_with_storage(
                 listen,
                 cli.socket,
                 data,
                 tcp_listen,
                 Some(work_directory),
+                config.storage,
             )
             .await;
         }
@@ -316,6 +364,7 @@ async fn entry() -> anyhow::Result<()> {
             config,
             work_directory,
             control_socket,
+            desktop_data,
             parent_pipe,
         } => {
             let injected = if token_stdin {
@@ -338,16 +387,17 @@ async fn entry() -> anyhow::Result<()> {
                 } else {
                     Default::default()
                 };
-                return macrun::worker::worker_profiles(
+                return macrun::worker::worker_profiles_with_desktop(
                     profiles,
                     control_socket,
                     tokens,
                     parent_pipe,
                     work_directory,
+                    desktop_data,
                 )
                 .await;
             }
-            return macrun::worker::worker_managed(
+            return macrun::worker::worker_managed_with_desktop(
                 macrun::worker::Options {
                     server: server.expect("server required").to_string(),
                     cert: cert.expect("cert required"),
@@ -359,10 +409,24 @@ async fn entry() -> anyhow::Result<()> {
                 injected,
                 parent_pipe,
                 work_directory,
+                desktop_data,
             )
             .await;
         }
         Cmd::Mcp => return frontend::mcp_for(cli.socket, root, cli.client).await,
+        Cmd::Storage { operation } => {
+            let (kind, options) = match operation {
+                StorageCmd::Report(options) => ("storage.report", options),
+                StorageCmd::Scan(options) => ("storage.scan", options),
+            };
+            let args = json!({"root":options.root,"offset":options.offset,"limit":options.limit});
+            if options.local {
+                let result = macrun::local::request(&cli.socket, kind, args).await?;
+                println!("{}", serde_json::to_string_pretty(&result)?);
+                return Ok(());
+            }
+            (kind.into(), args)
+        }
         Cmd::Status => ("status".into(), json!({})),
         Cmd::Call { operation, args } => (operation, serde_json::from_str(&args)?),
         Cmd::Exec {

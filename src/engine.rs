@@ -266,6 +266,42 @@ impl Engine {
             last_auto_prune: std::sync::Mutex::new(None),
         }))
     }
+    pub(crate) fn inventory_data(&self) -> &Path {
+        &self.data
+    }
+
+    pub(crate) fn inventory_config(&self) -> &crate::storage::Config {
+        &self.config.storage
+    }
+
+    pub(crate) fn inventory_namespaces(&self) -> impl Iterator<Item = String> {
+        let workspace = self
+            .scratch
+            .as_ref()
+            .and_then(|scratch| scratch.root().file_name()?.to_str().map(str::to_owned));
+        workspace
+            .into_iter()
+            .chain(std::iter::once(crate::snapshot::profile_namespace(
+                &self.fingerprint_key,
+            )))
+    }
+
+    pub(crate) async fn inventory_activity(&self) -> crate::storage::Activity {
+        let ids: Vec<_> = self.tasks.lock().await.keys().cloned().collect();
+        let data = std::path::absolute(&self.data).unwrap_or_else(|_| self.data.clone());
+        let tasks = data.join("tasks");
+        let mut paths: Vec<_> = ids.iter().map(|id| tasks.join(id)).collect();
+        if let Some(work) = &self.work_directory {
+            let profile = crate::snapshot::profile_namespace(&self.fingerprint_key);
+            let snapshots = work.join(".macrun/snapshots").join(profile.as_str());
+            paths.extend(ids.iter().map(|id| snapshots.join(id)));
+        }
+        crate::storage::Activity {
+            paths,
+            retention_days: [(data, self.safety.lock().await.retention_days)].into(),
+        }
+    }
+
     pub(crate) fn work_directory(&self) -> Option<&std::path::Path> {
         self.work_directory.as_deref()
     }

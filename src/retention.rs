@@ -244,7 +244,7 @@ struct StoredTask {
     workspace_bytes: u64,
 }
 
-fn terminal(record: &Value) -> bool {
+pub(crate) fn terminal(record: &Value) -> bool {
     matches!(
         record["status"].as_str(),
         Some("succeeded" | "failed" | "cancelled" | "timed_out" | "denied" | "unknown")

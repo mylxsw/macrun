@@ -17,6 +17,10 @@ struct TaskWorkspace {
     profile: String,
 }
 
+pub(crate) fn profile_namespace(profile_key: &[u8; 32]) -> String {
+    blake3::hash(profile_key).to_hex().to_string()
+}
+
 /// Keep the snapshot next to the other work, and its ownership record with
 /// the task. The profile namespace lets several connections share one folder.
 pub(crate) fn prepare_task_workspace(
@@ -26,7 +30,7 @@ pub(crate) fn prepare_task_workspace(
 ) -> Result<PathBuf> {
     let marker = TaskWorkspace {
         work: work.to_path_buf(),
-        profile: blake3::hash(profile_key).to_hex().to_string(),
+        profile: profile_namespace(profile_key),
     };
     let parent = task_workspace_parent(&marker, task, true)?;
     fs::create_dir(&parent)?;

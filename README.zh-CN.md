@@ -245,6 +245,41 @@ CuaDriver 内嵌截图默认等比缩放至宽 ≤1920、高 ≤1080，并使用
 
 Agent 会先发现这个工具实际支持的操作，再调用并查询任务结果。截图以图片内容返回，Agent 可以直接查看。不能只看“点击已发送”，还应读取操作后的画面，确认结果。
 
+## 存储盘点
+
+```bash
+macrun storage report
+macrun storage scan
+macrun --client WORKER_ID storage report --limit 0
+macrun storage report --root /报告中的绝对路径 --offset 8 --limit 50
+macrun --socket /path/to/worker-control.sock storage report --local
+```
+
+默认汇总 server 和已连接的 worker。用 `--client` 选择单台 worker，或用
+`--local` 连接 worker 的本地控制套接字。wire 操作为 `storage.report`、
+`storage.scan`。MCP 的只读 `storage_report` 支持 `client_id`、`root`、
+`offset` 和 `limit`。
+
+worker 的 TOML 和 `macrun serve --config` 指定的 server TOML 都支持可选
+配置。路径以扫描机器为准，使用绝对路径或 `~/`：
+
+```toml
+[storage]
+watch_roots = ["/path/to/read-only-extra-root"]
+```
+
+`report` 读取最近的落盘索引，并显示索引年龄。`scan` 请求后台刷新并立即
+返回。已有刷新在运行时继续推进当前扫描。每片的时间预算为 100 ms，最多
+推进 512 步，片间至少等待 100 ms。单个文件系统调用可能超过时间预算。
+定期刷新在上次扫描结束 15 分钟后开始。首次刷新完成前可能看到空索引。
+
+物理占用按文件系统分配块计算并包含目录块，逻辑占用按非目录条目的大小计算。
+硬链接在每个根内按 inode 计一次。嵌套根单独统计，父级汇总扣除嵌套根。
+报告会标出在用路径、权限错误和跨挂载点等造成的缺口。扫描跳过符号链接指向的
+内容。根汇总可包含超出索引条目上限的数据，分页请查看 `omitted_entries`、
+`next_offset`。索引只在服务自己的数据目录写入路径和选定元数据。
+报告中的可清理性反映扫描时的现有保留规则，仅供参考。
+
 ## 让 Agent 帮你安装
 
 把下面的请求发给有权限访问你机器的 Agent，并替换 `SERVER` 和 `MAC`：

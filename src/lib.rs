@@ -26,6 +26,7 @@ pub mod scheduler;
 pub mod screenshot;
 pub mod server_work;
 pub mod snapshot;
+pub mod storage;
 pub mod sync_transfer;
 pub mod transfer;
 pub mod transport;

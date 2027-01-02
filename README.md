@@ -245,6 +245,47 @@ Then ask your agent:
 
 The agent discovers the backend's actual tools, calls them, and queries the resulting task. Screenshots come back as image content the agent can inspect. Acknowledging a click is not enough—it should read the new screen to confirm the result.
 
+## Storage inventory
+
+```bash
+macrun storage report
+macrun storage scan
+macrun --client WORKER_ID storage report --limit 0
+macrun storage report --root /absolute/root/from/report --offset 8 --limit 50
+macrun --socket /path/to/worker-control.sock storage report --local
+```
+
+By default the server returns its inventory and reports from connected workers.
+Use `--client` for one worker or `--local` for the worker control socket. The
+wire operations are `storage.report` and `storage.scan`. MCP exposes
+`storage_report` with optional `client_id`, `root`, `offset`, and `limit`.
+
+The worker TOML and the server TOML passed to `macrun serve --config` accept
+an optional table. Paths are absolute or start with `~/` on the scanning host.
+
+```toml
+[storage]
+watch_roots = ["/path/to/read-only-extra-root"]
+```
+
+A report reads the latest index and includes its age. A scan request queues
+a refresh and returns immediately. If a refresh is already running, it
+continues the current scan. The scanner keeps its position between slices of
+up to 100 ms or 512 traversal steps and waits at least 100 ms between slices.
+A single filesystem call can run past a slice deadline. The regular refresh
+starts 15 minutes after the previous one ends. The first report can have an
+empty index while scanning starts.
+
+Physical bytes use filesystem block counts, including directory blocks.
+Logical bytes count non-directory sizes. Each root counts hard-linked inodes
+once. Nested roots are reported separately and excluded from the parent
+total. The index reports gaps from active paths, inaccessible paths, and mount
+boundaries. Directory symlinks are never traversed. A root summary can include
+entries beyond the index row cap. Check `omitted_entries` and `next_offset`
+when paging. The index stores paths and selected metadata in the service's
+private data directory. Reported cleanup eligibility reflects existing
+retention rules at scan time and is advisory.
+
 ## Let your agent install it
 
 Send this to an agent with access to your machines, replacing `SERVER` and `MAC`:

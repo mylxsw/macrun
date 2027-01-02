@@ -64,6 +64,7 @@ pub struct Backend {
 pub struct WorkerConfig {
     pub mcp: BTreeMap<String, Backend>,
     pub screenshots: crate::screenshot::Config,
+    pub storage: crate::storage::Config,
     /// Backends default to the shared physical desktop. Equal names serialize.
     pub resource_groups: BTreeMap<String, String>,
 }

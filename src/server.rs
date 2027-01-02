@@ -56,6 +56,27 @@ pub async fn serve_with_options(
     tcp: Option<std::net::SocketAddr>,
     work_directory: Option<PathBuf>,
 ) -> Result<()> {
+    serve_with_storage(
+        listen,
+        socket,
+        data,
+        tcp,
+        work_directory,
+        Default::default(),
+    )
+    .await
+}
+
+pub async fn serve_with_storage(
+    listen: std::net::SocketAddr,
+    socket: PathBuf,
+    data: PathBuf,
+    tcp: Option<std::net::SocketAddr>,
+    work_directory: Option<PathBuf>,
+    config: crate::storage::Config,
+) -> Result<()> {
+    use crate::storage::{Inventory, Role, Root};
+    let mut roots = config.roots(None)?;
     let _lock = wire::lock(&data)?;
     let work_directory = match work_directory {
         Some(path) => {
@@ -115,6 +136,37 @@ pub async fn serve_with_options(
         None
     };
     let state = Arc::new(Mutex::new(State::default()));
+    roots.push(Root::builtin(data.clone(), Role::ServerData, None)?);
+    if let Some(work) = &work_directory {
+        roots.push(Root::builtin(work.clone(), Role::ServerWork, None)?);
+    }
+    let inventory = Inventory::new(data.clone(), roots, "server")?;
+    let stop = tokio_util::sync::CancellationToken::new();
+    let _inventory_guard = stop.clone().drop_guard();
+    let inventory_task = {
+        let inventory = inventory.clone();
+        let state = state.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            inventory
+                .run(stop, || async {
+                    let mut paths = crate::workspace::active_paths();
+                    paths.extend(
+                        state
+                            .lock()
+                            .await
+                            .active
+                            .values()
+                            .filter_map(|job| std::path::absolute(&job.directory).ok()),
+                    );
+                    crate::storage::Activity {
+                        paths,
+                        ..Default::default()
+                    }
+                })
+                .await;
+        })
+    };
     crate::logging::event(
         "server",
         "listening",
@@ -147,11 +199,13 @@ pub async fn serve_with_options(
                 tokio::spawn(async move {let result=async{let conn=crate::transport::accept(stream,acceptor).await?;register_connection(conn,s,t,d).await}.await;if result.is_err(){crate::logging::event("server","tcp_connection_error",json!({"status":"failed"}));}});
             },
             incoming=endpoint.accept()=>{if let Some(incoming)=incoming {let s=state.clone();let t=token.clone();let d=data.clone();tokio::spawn(async move {if register(incoming,s,t,d).await.is_err() {crate::logging::event("server", "connection_error", json!({"status":"failed"}));}});}},
-            accepted=local.accept()=>{let (stream,_)=accepted?;let s=state.clone();let d=data.clone();let w=work_directory.clone();tokio::spawn(async move {if handle_cli(stream,s,d,w).await.is_err(){crate::logging::event("server", "cli_error", json!({"status":"failed","reason":"request_decode_or_transport_failed"}));}});},
+            accepted=local.accept()=>{let (stream,_)=accepted?;let s=state.clone();let d=data.clone();let w=work_directory.clone();let inventory=inventory.clone();tokio::spawn(async move {if handle_cli(stream,s,d,w,inventory).await.is_err(){crate::logging::event("server", "cli_error", json!({"status":"failed","reason":"request_decode_or_transport_failed"}));}});},
             _=tokio::signal::ctrl_c()=>break,
             _=terminate.recv()=>break,
         }
     }
+    stop.cancel();
+    inventory_task.await?;
     state.lock().await.draining = true;
     let _ = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -348,6 +402,7 @@ async fn handle_cli(
     state: Shared,
     data: PathBuf,
     work_directory: Option<PathBuf>,
+    inventory: Arc<crate::storage::Inventory>,
 ) -> Result<()> {
     let mut req: Request = wire::recv(&mut socket).await?;
     let target_value = req.args.as_object_mut().and_then(|a| a.remove("client_id"));
@@ -362,6 +417,16 @@ async fn handle_cli(
         return Ok(());
     }
     let target = target_value.and_then(|v| v.as_str().map(str::to_owned));
+    if matches!(req.kind.as_str(), "storage.report" | "storage.scan") {
+        let reply = match storage_request(req, &state, &inventory, target).await {
+            Ok(value) => Reply::Status { value },
+            Err(error) => Reply::Error {
+                error: Fault::new("storage_error", error),
+            },
+        };
+        wire::send(&mut socket, &reply).await?;
+        return Ok(());
+    }
     let request_id = id();
     let mut log = crate::logging::Operation::new("server", &req.kind, &request_id);
     log.context(&req.args);
@@ -394,7 +459,7 @@ async fn handle_cli(
                         .map(|t| (*t).clone())
                 })
         });
-        let value = json!({"server_capabilities":["binary_transfer_v1",crate::server_work::MANAGED_WORKSPACE],"connected":!s.peers.is_empty(),"workers":workers,"worker":peer.map(|p|&p.status),"sampled_at":peer.map(|p|p.seen),"active":active,"active_transfers":transfers,"draining":s.draining,"last":s.last,"work_directory":work_directory,"scratch_retention_ms":crate::server_work::SCRATCH_RETENTION_MS});
+        let value = json!({"server_capabilities":["binary_transfer_v1",crate::server_work::MANAGED_WORKSPACE,crate::storage::CAPABILITY],"connected":!s.peers.is_empty(),"workers":workers,"worker":peer.map(|p|&p.status),"sampled_at":peer.map(|p|p.seen),"active":active,"active_transfers":transfers,"draining":s.draining,"last":s.last,"work_directory":work_directory,"scratch_retention_ms":crate::server_work::SCRATCH_RETENTION_MS});
         drop(s);
         log.send(&mut socket, &Reply::Status { value }).await?;
         return Ok(());
@@ -724,6 +789,93 @@ async fn handle_cli(
         follow(socket, active, receiver).await
     }
 }
+async fn storage_request(
+    req: Request,
+    state: &Shared,
+    inventory: &crate::storage::Inventory,
+    target: Option<String>,
+) -> Result<Value> {
+    use futures_util::{StreamExt, stream};
+    let query = crate::storage::Query::parse(req.args.clone())?;
+    let peers = {
+        let state = state.lock().await;
+        if let Some(target) = target.as_ref() {
+            let id = select_client(&state, Some(target))?;
+            vec![(id.clone(), state.peers[&id].clone())]
+        } else {
+            state
+                .peers
+                .iter()
+                .map(|(id, peer)| (id.clone(), peer.clone()))
+                .collect()
+        }
+    };
+    let mut machines = Vec::new();
+    if target.is_none() {
+        if req.kind == "storage.scan" {
+            inventory.trigger();
+        }
+        machines.push(inventory.machine(&query, None));
+    }
+    let mut errors = Vec::new();
+    let outgoing = stream::iter(peers)
+        .map(|(client_id, peer)| {
+            let req = &req;
+            async move {
+                let supported = peer.status["capabilities"]
+                    .as_array()
+                    .is_some_and(|caps| caps.iter().any(|cap| cap == crate::storage::CAPABILITY));
+                if !supported {
+                    return (client_id, Err("inventory_unsupported"));
+                }
+                let result = tokio::time::timeout(Duration::from_millis(800), async {
+                    let (mut out, mut input) = peer.connection.open_bi().await?;
+                    let task = Task {
+                        job_id: id(),
+                        request: req.clone(),
+                        project: Project::default(),
+                        manifest: None,
+                    };
+                    wire::send(&mut out, &task).await?;
+                    out.finish()?;
+                    wire::recv::<_, Reply>(&mut input).await
+                })
+                .await;
+                let result = match result {
+                    Ok(Ok(Reply::Status { value })) => value["machines"]
+                        .as_array()
+                        .and_then(|machines| machines.first())
+                        .filter(|row| row.is_object())
+                        .cloned()
+                        .ok_or("invalid_worker_report"),
+                    _ => Err("worker_report_unavailable"),
+                };
+                (client_id, result)
+            }
+        })
+        .buffer_unordered(16);
+    tokio::pin!(outgoing);
+    let mut bytes = serde_json::to_vec(&machines)?.len();
+    while let Some((client_id, result)) = outgoing.next().await {
+        match result {
+            Ok(mut machine) => {
+                machine["client_id"] = json!(client_id);
+                let size = serde_json::to_vec(&machine)?.len();
+                if bytes + size > wire::MAX_FRAME / 2 {
+                    errors.push(json!({"client_id":client_id,"code":"report_size_limit"}));
+                } else {
+                    bytes += size + 1;
+                    machines.push(machine);
+                }
+            }
+            Err(code) => errors.push(json!({"client_id":client_id,"code":code})),
+        }
+    }
+    machines.sort_by(|a, b| a["client_id"].as_str().cmp(&b["client_id"].as_str()));
+    errors.sort_by(|a, b| a["client_id"].as_str().cmp(&b["client_id"].as_str()));
+    Ok(json!({"machines":machines,"errors":errors}))
+}
+
 async fn follow(
     mut socket: UnixStream,
     active: Active,
