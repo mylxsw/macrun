@@ -21,6 +21,7 @@ export function SettingsPage({
   refresh,
   setError,
   onPair,
+  onStorage,
   manualOpen = false,
   actionError,
 }: {
@@ -32,6 +33,7 @@ export function SettingsPage({
   refresh: () => Promise<void>;
   setError: (s: string) => void;
   onPair: (add?: boolean) => void;
+  onStorage?: () => void;
   manualOpen?: boolean;
   actionError?: string;
 }) {
@@ -117,6 +119,17 @@ export function SettingsPage({
               {label}
             </a>
           ))}
+          {onStorage && (
+            <a
+              href="#storage"
+              onClick={(event) => {
+                event.preventDefault();
+                onStorage();
+              }}
+            >
+              {tr("存储")}
+            </a>
+          )}
         </nav>
       </header>
       {(app?.legacy_running || app?.legacy_detected) && (

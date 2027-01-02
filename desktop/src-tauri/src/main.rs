@@ -9,6 +9,7 @@ mod native_panel;
 // Pure presentation logic; compiled everywhere so its tests run on any host.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod panel_model;
+mod storage;
 mod supervisor;
 mod tray;
 use crate::localization::{interpolate as tr_format, text as tr};
@@ -432,7 +433,10 @@ fn read_app_state(app: &tauri::AppHandle) -> Value {
     let running = child
         .as_mut()
         .is_some_and(|c| c.try_wait().ok().flatten().is_none());
-    json!({"locale":localization::locale(),"preferences":*rt.preferences.lock().unwrap(),"worker_running":running,"worker_starting":rt.starting.load(Ordering::SeqCst),"snapshot":*rt.snapshot.lock().unwrap(),"settings":rt.settings.lock().unwrap().public_value(),"data_dir":rt.data,"legacy_running":system.legacy_running,"legacy_detected":system.legacy_detected,"autostart":system.autostart,"platform":std::env::consts::OS})
+    let mut snapshot = rt.snapshot.lock().unwrap().clone();
+    app.state::<storage::TrayInventory>()
+        .decorate(&mut snapshot);
+    json!({"locale":localization::locale(),"preferences":*rt.preferences.lock().unwrap(),"worker_running":running,"worker_starting":rt.starting.load(Ordering::SeqCst),"snapshot":snapshot,"settings":rt.settings.lock().unwrap().public_value(),"data_dir":rt.data,"legacy_running":system.legacy_running,"legacy_detected":system.legacy_detected,"autostart":system.autostart,"platform":std::env::consts::OS})
 }
 
 #[cfg(test)]
@@ -851,6 +855,10 @@ async fn start_worker(
         } else {
             anyhow::bail!("bundled worker is missing");
         };
+        let config_path = storage::worker_config(&rt.data, &cfg.backend_config)?;
+        for profile in &mut profiles {
+            profile.options.config.clone_from(&config_path);
+        }
         let worker_data = rt.data.join("worker");
         if !worker_data.join("desktop-policy.json").exists() {
             wire::atomic_json(
@@ -897,8 +905,8 @@ async fn start_worker(
                 "--token-file",
                 &cfg.token_file,
             ]);
-            if !cfg.backend_config.is_empty() {
-                command.arg("--config").arg(&cfg.backend_config);
+            if let Some(path) = config_path {
+                command.arg("--config").arg(path);
             }
         }
         command
@@ -1278,6 +1286,9 @@ fn main() {
             native::migrate_legacy,
             start_worker,
             control,
+            storage::storage_request,
+            storage::storage_totals,
+            storage::storage_watch_roots,
             export_metrics,
             stop_worker,
             exit_app,
@@ -1328,6 +1339,7 @@ fn main() {
                 system_state: Mutex::new(None),
             });
             app.manage(Mutex::new(None::<tray::Presentation>));
+            app.manage(storage::TrayInventory::default());
             let handle = app.handle().clone();
             if !isolated_preview() {
                 app.global_shortcut().register("Control+Alt+Super+Period")?;
@@ -1499,6 +1511,10 @@ fn main() {
                     }
                 }
             });
+            let tray_handle = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                storage::refresh_tray(&tray_handle).await;
+            });
             tauri::async_runtime::spawn(async move {
                 loop {
                     let sock = handle.state::<Runtime>().socket.clone();
@@ -1506,8 +1522,12 @@ fn main() {
                         let mut stream = tokio::net::UnixStream::connect(sock).await?;
                         wire::send(&mut stream, &json!({"action":"subscribe"})).await?;
                         loop {
-                            let v: Value = wire::recv(&mut stream).await?;
-                            *handle.state::<Runtime>().snapshot.lock().unwrap() = v.clone();
+                            let mut v: Value = wire::recv(&mut stream).await?;
+                            let rt = handle.state::<Runtime>();
+                            let inventory = handle.state::<storage::TrayInventory>();
+                            inventory.set_connected(v.is_object());
+                            *rt.snapshot.lock().unwrap() = v.clone();
+                            inventory.decorate(&mut v);
                             let active = v["tasks"].as_array().is_some_and(|tasks| {
                                 tasks
                                     .iter()
@@ -1561,7 +1581,11 @@ fn main() {
                             native::macrun_keep_awake(false);
                         }
                         overlay_visible(&handle, false);
-                        *handle.state::<Runtime>().snapshot.lock().unwrap() = Value::Null;
+                        let rt = handle.state::<Runtime>();
+                        *rt.snapshot.lock().unwrap() = Value::Null;
+                        handle
+                            .state::<storage::TrayInventory>()
+                            .set_connected(false);
                         tray_status(&handle, &Value::Null);
                         #[cfg(target_os = "macos")]
                         native_panel::update(&handle, &Value::Null);

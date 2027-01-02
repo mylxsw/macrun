@@ -90,6 +90,7 @@ export type Snapshot = {
     yield_until: number;
     desktop?: Record<DesktopTier, TierPolicy>;
   };
+  storage_inventory?: import("./storageModel").StorageSummary;
   storage?: {
     scanned_at: number;
     task_bytes: number;

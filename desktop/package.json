@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "tsc && vite build",
-    "test": "node scripts/dark-theme.mjs --check && node --test tests/*.test.mjs && node scripts/test-ui.mjs",
+    "test": "node scripts/dark-theme.mjs --check && node --test tests/*.test.mjs && vitest run tests/*.test.ts && node scripts/test-ui.mjs",
     "tauri": "tauri",
     "desktop:dev": "node scripts/tauri.mjs dev",
     "desktop:build": "node scripts/tauri.mjs build",

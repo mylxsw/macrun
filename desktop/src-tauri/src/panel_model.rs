@@ -381,6 +381,35 @@ fn tier_label(tier: &str) -> &'static str {
 }
 
 /// Builds the panel model. `now` is milliseconds since the Unix epoch.
+fn storage_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    for unit in ["KiB", "MiB", "GiB", "TiB"] {
+        value /= 1024.0;
+        if value < 1024.0 || unit == "TiB" {
+            return format!("{value:.1} {unit}");
+        }
+    }
+    unreachable!()
+}
+
+pub fn storage_label(available: bool, summary: Option<crate::storage::Summary>) -> String {
+    match (available, summary) {
+        (true, Some(summary)) => crate::tr_format(
+            "{0} 占用 · {1} 可回收 · {2} 项可清理",
+            &[
+                storage_bytes(summary.used),
+                storage_bytes(summary.recoverable),
+                summary.cleanable_entries.to_string(),
+            ],
+        ),
+        (true, None) => tr("正在统计存储…").to_owned(),
+        (false, _) => tr("查看存储").to_owned(),
+    }
+}
+
 pub fn presentation(v: &Value, pending: Vec<String>, error: String, now: u64) -> Value {
     let available = !v.is_null();
     let tasks: Vec<&Value> = v["tasks"]
