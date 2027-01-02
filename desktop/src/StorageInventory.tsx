@@ -325,7 +325,7 @@ export function RootEntries({
   };
   return (
     <>
-      <div className="storage-controls">
+      <div className="storage-controls storage-filters">
         <label className="storage-search">
           <Search size={15} aria-hidden />
           <input
